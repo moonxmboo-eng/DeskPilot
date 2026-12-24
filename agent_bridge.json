@@ -1,0 +1,9 @@
+{
+  "engine": "codex",
+  "model_provider": "",
+  "model": "",
+  "reasoning_effort": "auto",
+  "binary": "",
+  "workdir": "",
+  "custom_cmd": ""
+}

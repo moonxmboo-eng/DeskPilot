@@ -1,0 +1,6 @@
+mcp==1.30.0
+Pillow==13.0.0
+httpx==0.29.0
+numpy==2.5.5
+sherpa-onnx==2.0.4
+sounddevice==0.5.6
