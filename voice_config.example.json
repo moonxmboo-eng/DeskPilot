@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "preload": true,
+  "profile": "qwen-0.6b",
+  "device": "cuda:0",
+  "mic_on_start": false,
+  "input_device": "wasapi-default",
+  "vad": {
+    "threshold": 0.50,
+    "preroll_ms": 384,
+    "silence_ms": 384,
+    "tail_ms": 128
+  },
+  "asr_denoise": false,
+  "speaker_policy": "preserve_owner_lock",
+  "context_mode": "off",
+  "log_text": false,
+  "tts": {
+    "enabled": false,
+    "backend": "sapi",
+    "mode": "on_demand",
+    "rate": 0,
+    "volume": 100,
+    "allow_while_listening": true,
+    "api_key": "",
+    "base_url": "https://api.xiaomimimo.com/v1",
+    "model": "mimo-v2.5-tts",
+    "voice": "mimo_default",
+    "style": "",
+    "fallback_sapi": true
+  }
+}
