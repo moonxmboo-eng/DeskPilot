@@ -157,7 +157,27 @@ export async function handleRpc(request) {
   const params = request?.params || {};
 
   if (method === "screen" || method === "observe") {
-    return await postDaemonRpc("desktop_observe", {});
+    const args = params.compact ? { compact: true } : {};
+    return await postDaemonRpc("desktop_observe", args);
+  }
+  if (method === "roi") {
+    const args = {};
+    if (typeof params.x === "number") args.x = params.x;
+    if (typeof params.y === "number") args.y = params.y;
+    if (typeof params.width === "number") args.width = params.width;
+    if (typeof params.height === "number") args.height = params.height;
+    if (typeof params.quality === "number") args.quality = params.quality;
+    if (params.overview === true || params.include_overview === true) {
+      args.overview = true;
+    }
+    return await postDaemonRpc("desktop_observe_roi", args);
+  }
+  if (method === "burst" || method === "contact_sheet") {
+    const args = {};
+    if (typeof params.frames === "number") args.frames = params.frames;
+    if (typeof params.duration_ms === "number") args.duration_ms = params.duration_ms;
+    if (typeof params.quality === "number") args.quality = params.quality;
+    return await postDaemonRpc("desktop_observe_burst", args);
   }
   if (method === "run" || method === "act") {
     const raw = Array.isArray(params.actions)
@@ -180,6 +200,21 @@ export async function handleRpc(request) {
   }
   if (method === "stop") {
     return await postDaemonRpc("desktop_stop", {});
+  }
+  if (method === "mem_list" || method === "memory_list") {
+    return await postDaemonRpc("memory_list", {});
+  }
+  if (method === "mem_read" || method === "memory_read") {
+    return await postDaemonRpc("memory_read", { key: String(params.key || "") });
+  }
+  if (method === "mem_save" || method === "memory_save") {
+    const args = {
+      key: String(params.key || ""),
+      content: String(params.content ?? ""),
+    };
+    if (params.mode) args.mode = String(params.mode);
+    if (params.append === true) args.append = true;
+    return await postDaemonRpc("memory_save", args);
   }
   throw new Error(`Unknown deskpilot RPC method: ${method}`);
 }

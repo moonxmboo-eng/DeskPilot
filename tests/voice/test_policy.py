@@ -180,6 +180,82 @@ class PolicyTests(unittest.TestCase):
             self.assertIsInstance(dec, Decision)
             self.assertIn(dec.action, allowed)
 
+    def test_noisy_multiview_fallback_and_borderline_review(self):
+        from asr import extract_high_snr_voiced, trim_silence
+
+        rng = np.random.default_rng(7)
+        # 1.2s ambient noise + 0.6s speech + 0.6s ambient noise
+        noise_pre = rng.standard_normal(int(16000 * 1.2)).astype(np.float32) * 0.015
+        speech = rng.standard_normal(int(16000 * 0.6)).astype(np.float32) * 0.08
+        noise_post = rng.standard_normal(int(16000 * 0.6)).astype(np.float32) * 0.015
+        noisy_utt = np.concatenate([noise_pre, speech, noise_post])
+
+        trimmed = trim_silence(noisy_utt)
+        self.assertLess(trimmed.size, int(noisy_utt.size * 0.65), "trim_silence must strip ambient noise edges")
+        hsnr = extract_high_snr_voiced(noisy_utt)
+        self.assertGreaterEqual(hsnr.size, int(16000 * 0.32))
+        self.assertLess(hsnr.size, int(noisy_utt.size * 0.65))
+
+        owner = np.zeros(192, dtype=np.float32)
+        owner[0] = 1.0
+        low_vec = np.zeros(192, dtype=np.float32)
+        low_vec[0], low_vec[1] = 0.25, 0.9682
+        border_vec = np.zeros(192, dtype=np.float32)
+        border_vec[0], border_vec[1] = 0.30, 0.9539
+        pass_vec = np.zeros(192, dtype=np.float32)
+        pass_vec[0], pass_vec[1] = 0.62, 0.7846
+
+        # Primary denoised view fails (0.25), sub-window / raw fallback rescues (0.62) -> pass
+        ext_rescue = Mock()
+        ext_rescue.create_stream.side_effect = lambda: Mock()
+        ext_rescue.is_ready.return_value = True
+        ext_rescue.compute.side_effect = [low_vec, low_vec, low_vec, low_vec, low_vec, pass_vec]
+        d_rescue = verify_speaker(
+            noisy_utt,
+            SpeakerPolicy(mode="preserve_owner_lock"),
+            extractor=ext_rescue,
+            owner_emb=owner,
+            threshold=0.34,
+            raw_audio16=noisy_utt,
+        )
+        self.assertEqual(d_rescue.status, "pass")
+        self.assertEqual(d_rescue.view, "raw_hsnr")
+
+        # Noisy borderline (0.30 vs 0.34, SNR < 16 dB) -> uncertain (routes to review, never auto-submits)
+        ext_border = Mock()
+        ext_border.create_stream.side_effect = lambda: Mock()
+        ext_border.is_ready.return_value = True
+        ext_border.compute.return_value = border_vec
+        d_border = verify_speaker(
+            noisy_utt,
+            SpeakerPolicy(mode="preserve_owner_lock"),
+            extractor=ext_border,
+            owner_emb=owner,
+            threshold=0.34,
+            raw_audio16=noisy_utt,
+        )
+        self.assertEqual(d_border.status, "uncertain")
+        self.assertEqual(d_border.reason, "speaker_noisy_borderline")
+        self.assertEqual(decide({"truncated": False, "gap": False}, d_border, {"text": "打开浏览器"}).action, "review")
+
+        # Clearly mismatched bystander (0.15) stays strictly blocked even under noise
+        bystander_vec = np.zeros(192, dtype=np.float32)
+        bystander_vec[0], bystander_vec[1] = 0.15, 0.9887
+        ext_bystander = Mock()
+        ext_bystander.create_stream.side_effect = lambda: Mock()
+        ext_bystander.is_ready.return_value = True
+        ext_bystander.compute.return_value = bystander_vec
+        d_bystander = verify_speaker(
+            noisy_utt,
+            SpeakerPolicy(mode="preserve_owner_lock"),
+            extractor=ext_bystander,
+            owner_emb=owner,
+            threshold=0.34,
+            raw_audio16=noisy_utt,
+        )
+        self.assertEqual(d_bystander.status, "fail")
+        self.assertEqual(decide({"truncated": False, "gap": False}, d_bystander, {"text": "删除文件"}).action, "blocked")
+
 
 if __name__ == "__main__":
     unittest.main()

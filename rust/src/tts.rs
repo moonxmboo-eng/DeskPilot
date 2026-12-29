@@ -1,4 +1,4 @@
-//! Local offline TTS controller using pure Rust Win32 COM `ISpVoice` FFI.
+//! Shared TTS playback controller for local SAPI and streamed MiMo speech.
 //!
 //! Safety & architecture guarantees:
 //! - Zero external Cargo crates and zero shell/PowerShell execution.
@@ -14,7 +14,7 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -75,7 +75,7 @@ const VTBL_TOKEN_GET_STRING_VALUE: usize = 6;
 
 const MAX_TTS_CHARS: usize = 260;
 const DEFAULT_MIC_PAUSE_TIMEOUT: Duration = Duration::from_millis(600);
-const DEFAULT_ECHO_TAIL: Duration = Duration::from_millis(350);
+const DEFAULT_ECHO_TAIL: Duration = Duration::from_millis(180);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LangKind {
@@ -123,6 +123,20 @@ pub trait TtsBackend: Send + 'static {
         volume: u32,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<TtsSpeakResult, String>;
+
+    /// Keep the sanitized sentence intact for cloud synthesis. Record when
+    /// playback begins separately from network and microphone waiting time.
+    fn speak_narration(
+        &mut self,
+        text: &str,
+        cue: &Narration,
+        rate: i32,
+        volume: u32,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<TtsSpeakResult, String> {
+        let _ = cue.first_audio.set(Instant::now());
+        self.speak_segments(&split_language_segments(text), rate, volume, is_cancelled)
+    }
 
     /// Releases backend resources on worker thread exit.
     fn teardown(&mut self) {}
@@ -751,7 +765,50 @@ pub fn split_language_segments(clean: &str) -> Vec<(LangKind, String)> {
     segments
 }
 
+/// A receipt follows one utterance through the existing half-duplex worker.
+/// Dropping a rejected, superseded or cancelled job disconnects its receiver.
+pub(crate) struct SpeechReceipt {
+    generation: u64,
+    done: std::sync::mpsc::Receiver<bool>,
+    first_audio: Arc<OnceLock<Instant>>,
+}
+
+impl SpeechReceipt {
+    pub(crate) fn first_audio(&self) -> Option<Instant> {
+        self.first_audio.get().copied()
+    }
+
+    pub(crate) fn poll(&self, ctrl: &TtsController) -> Option<bool> {
+        if ctrl.cancel_gen.load(Ordering::SeqCst) != self.generation {
+            return Some(false);
+        }
+        match self.done.try_recv() {
+            Ok(ok) => Some(ok),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(_) => Some(false),
+        }
+    }
+
+    pub(crate) fn stop(&self, ctrl: &TtsController) {
+        // Do not cancel a newer voice reply or a manual read-aloud.
+        let (lock, cv) = &*ctrl.queue;
+        let mut st = lock.lock().unwrap();
+        if ctrl.cancel_gen.compare_exchange(self.generation, self.generation + 1,
+            Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            st.pending = None;
+            cv.notify_one();
+        }
+    }
+}
+
+pub struct Narration {
+    done: std::sync::mpsc::Sender<bool>,
+    pub(crate) first_audio: Arc<OnceLock<Instant>>,
+    pub(crate) voice: &'static str,
+}
+
 struct SpeakJob {
+    narration: Option<Narration>,
     raw_text: String,
     cancel_gen: u64,
     rate: i32,
@@ -875,8 +932,7 @@ impl TtsController {
                 let Some(clean) = sanitize_for_tts(&job.raw_text) else {
                     continue;
                 };
-                let segments = split_language_segments(&clean);
-                if segments.is_empty() {
+                if clean.trim().is_empty() {
                     continue;
                 }
 
@@ -914,10 +970,20 @@ impl TtsController {
                 let cg_check = Arc::clone(&cg_w);
                 let sd_check = Arc::clone(&sd_w);
                 let my_cg = job.cancel_gen;
-                let stop_status = match backend.speak_segments(&segments, job.rate, job.volume, &|| {
+                let mut completed = false;
+                let cancelled = || {
                     sd_check.load(Ordering::SeqCst) || cg_check.load(Ordering::SeqCst) != my_cg
-                }) {
-                    Ok(res) => res.stop_status,
+                };
+                let result = if let Some(cue) = &job.narration {
+                    backend.speak_narration(&clean, cue, job.rate, job.volume, &cancelled)
+                } else {
+                    backend.speak_segments(&split_language_segments(&clean), job.rate, job.volume, &cancelled)
+                };
+                let stop_status = match result {
+                    Ok(res) => {
+                        completed = res.completed && !res.cancelled;
+                        res.stop_status
+                    }
                     Err(e) => TtsStopStatus::BackendError(e),
                 };
 
@@ -947,6 +1013,9 @@ impl TtsController {
                     cv.notify_all();
                 }
                 on_state(false);
+                if let Some(cue) = job.narration {
+                    let _ = cue.done.send(completed && !was_cancelled && confirmed_silent);
+                }
 
                 // NEVER auto-resume if silence was not confirmed (CancelTimeout / BackendError)
                 // or if user intent changed during playback.
@@ -1005,17 +1074,27 @@ impl TtsController {
 
     /// Queues text for playback (latest-wins, cancelling any active speech first).
     pub fn speak(&self, raw_text: String) {
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return;
-        }
+        self.enqueue(raw_text, None);
+    }
+
+    pub(crate) fn narrate(&self, text: String, voice: &'static str) -> Option<SpeechReceipt> {
+        let (done, rx) = std::sync::mpsc::channel();
+        let first_audio = Arc::new(OnceLock::new());
+        let cue = Narration { done, first_audio: Arc::clone(&first_audio), voice };
+        let generation = self.enqueue(text, Some(cue))?;
+        Some(SpeechReceipt { generation, done: rx, first_audio })
+    }
+
+    fn enqueue(&self, raw_text: String, narration: Option<Narration>) -> Option<u64> {
         let cfg = self.config();
-        let cg = self.cancel_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let (lock, cv) = &*self.queue;
         let mut st = lock.lock().unwrap();
-        if st.stop {
-            return;
+        if st.stop || self.shutting_down.load(Ordering::SeqCst) || (narration.is_some() && !cfg.enabled) {
+            return None;
         }
+        let cg = self.cancel_gen.fetch_add(1, Ordering::SeqCst) + 1;
         st.pending = Some(SpeakJob {
+            narration,
             raw_text,
             cancel_gen: cg,
             rate: cfg.rate,
@@ -1023,6 +1102,7 @@ impl TtsController {
             allow_while_listening: cfg.allow_while_listening,
         });
         cv.notify_one();
+        Some(cg)
     }
 
     /// Immediately cancels queued or active speech (interrupts SAPI within ~20ms).
@@ -1358,6 +1438,38 @@ mod tests {
         fn current_user_intent_epoch(&self) -> u64 {
             self.epoch.load(Ordering::SeqCst)
         }
+    }
+
+    #[test]
+    fn narration_receipt_does_not_interrupt_newer_speech() {
+        let spoken = Arc::new(Mutex::new(Vec::new()));
+        let backend = FakeBackend {
+            step_ms: 5, steps: 8, spoken: spoken.clone(),
+            teardown_called: Arc::new(AtomicBool::new(false)),
+            active_now: Arc::new(AtomicBool::new(false)),
+            mic_open_check: None, overlap_count: Arc::new(AtomicU64::new(0)),
+        };
+        let ctrl = TtsController::with_backend(VoiceTtsConfig::default(), backend,
+            None, Arc::new(|_| {}), Duration::from_millis(200), Duration::ZERO);
+        assert!(ctrl.narrate("静音".into(), "茉莉").is_none());
+        ctrl.set_config(VoiceTtsConfig { enabled: true, ..Default::default() });
+        let old = ctrl.narrate("先画三角形".into(), "茉莉").unwrap();
+        let new = ctrl.narrate("现在画出频谱".into(), "茉莉").unwrap();
+        old.stop(&ctrl);
+        assert_eq!(old.poll(&ctrl), Some(false));
+        let until = Instant::now()+Duration::from_secs(2);
+        let ok = loop {
+            if let Some(res) = new.poll(&ctrl) { break res; }
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(ok);
+        assert!(new.first_audio().is_some());
+        assert!(spoken.lock().unwrap().last().unwrap().contains("频谱"));
+        let stop = ctrl.narrate("暂停".into(), "茉莉").unwrap();
+        stop.stop(&ctrl);
+        assert_eq!(stop.poll(&ctrl), Some(false));
+        ctrl.shutdown();
     }
 
     #[test]

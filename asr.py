@@ -10,14 +10,63 @@ import sherpa_onnx
 HERE = Path(__file__).resolve().parent
 MODELS_DIR = HERE / "models"
 MODEL = MODELS_DIR / "sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05"
+SENSEVOICE_DIR = MODELS_DIR / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09"
 GTCRN_MODEL = MODELS_DIR / "gtcrn_simple.onnx"
 VOICEPRINT_FILE = MODELS_DIR / "owner_voiceprint.npy"
 THRESHOLD_FILE = MODELS_DIR / "voiceprint_threshold.txt"
 
+import re as _re
 from voice_policy import is_single_char_noise, is_stop_word
+
+_SENSEVOICE_TAG_RE = _re.compile(r"<\|[^|>]+\|>")
 
 STOP_WORDS = {"停", "停止", "停下", "暂停", "立刻停止", "取消操作", "马上停止", "别动"}
 STOP_SUFFIXES = ("立刻停止", "马上停止", "取消操作", "停止操作", "给我停下", "停一下")
+
+
+def _find_sensevoice_dir(models_dir: Path | None = None) -> Path | None:
+    base = Path(models_dir) if models_dir is not None else MODELS_DIR
+    candidates = [
+        base / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09",
+        base / "sensevoice",
+    ]
+    if base.is_dir():
+        candidates.extend(sorted(base.glob("sherpa-onnx-sense-voice*")))
+    for d in candidates:
+        if d.is_dir() and (d / "tokens.txt").is_file() and ((d / "model.int8.onnx").is_file() or (d / "model.onnx").is_file()):
+            return d
+    return None
+
+
+def build_sensevoice_recognizer(models_dir: Path | None = None, num_threads: int = 4):
+    """Build local CPU SenseVoice-Small int8 offline recognizer (~0.8s load, 55-150ms infer)."""
+    d = _find_sensevoice_dir(models_dir)
+    if d is None:
+        return None
+    model_file = d / "model.int8.onnx" if (d / "model.int8.onnx").is_file() else d / "model.onnx"
+    tokens_file = d / "tokens.txt"
+    return sherpa_onnx.OfflineRecognizer.from_sense_voice(
+        model=str(model_file),
+        tokens=str(tokens_file),
+        num_threads=max(1, int(num_threads)),
+        use_itn=True,
+        provider="cpu",
+    )
+
+
+def transcribe_sensevoice(recognizer, samples_16k: np.ndarray) -> str:
+    """Transcribe 16 kHz float32 audio with SenseVoice and strip special <|...|> tokens."""
+    if recognizer is None:
+        return ""
+    arr = np.asarray(samples_16k, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return ""
+    stream = recognizer.create_stream()
+    stream.accept_waveform(16000, arr)
+    recognizer.decode_stream(stream)
+    raw = str(getattr(stream.result, "text", "") or "")
+    cleaned = _SENSEVOICE_TAG_RE.sub("", raw).strip()
+    return cleaned
 
 
 def engine():
@@ -147,13 +196,31 @@ def build_speaker_extractor():
         return None
 
 
+def estimate_speech_snr_db(audio_16k: np.ndarray, frame_ms: int = 20) -> float | None:
+    """Estimate utterance speech-to-noise ratio (dB) from 20 ms frame RMS percentiles."""
+    arr = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+    frame = max(1, int(16000 * frame_ms / 1000))
+    n_frames = arr.size // frame
+    if n_frames < 10:
+        return None
+    trimmed = arr[: n_frames * frame].reshape(n_frames, frame)
+    rms = np.sqrt(np.mean(trimmed * trimmed, axis=1) + 1e-12)
+    noise_floor = float(np.percentile(rms, 15))
+    speech_level = float(np.percentile(rms, 92))
+    if speech_level <= 1e-6:
+        return 0.0
+    if noise_floor <= 1e-6:
+        return 40.0
+    return float(20.0 * np.log10(max(speech_level, 1e-6) / max(noise_floor, 1e-6)))
+
+
 def trim_silence(
     audio_16k: np.ndarray,
     frame_ms: int = 20,
     rms_floor: float = 0.0012,
     pad_frames: int = 4,
 ) -> np.ndarray:
-    """Trim leading and trailing silence from 16kHz float32 audio."""
+    """Trim leading and trailing silence or stationary ambient noise from 16kHz float32 audio."""
     arr = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
     if arr.size == 0:
         return arr
@@ -165,12 +232,47 @@ def trim_silence(
     rms = np.sqrt(np.mean(trimmed * trimmed, axis=1) + 1e-12)
     ref_level = float(np.percentile(rms, 95)) if rms.size else 0.0
     thresh = max(rms_floor, ref_level * 0.08)
+    if n_frames >= 10:
+        noise_floor = float(np.percentile(rms, 15))
+        if noise_floor > rms_floor and ref_level > noise_floor * 1.5:
+            noise_thresh = min(ref_level * 0.50, noise_floor * 1.65)
+            thresh = max(thresh, noise_thresh)
     voiced = np.flatnonzero(rms >= thresh)
     if voiced.size == 0:
         return np.empty(0, dtype=np.float32)
     start = max(0, int(voiced[0]) - pad_frames) * frame
     end = min(n_frames, int(voiced[-1]) + 1 + pad_frames) * frame
     return arr[start:end]
+
+
+def extract_high_snr_voiced(
+    audio_16k: np.ndarray,
+    frame_ms: int = 20,
+    rms_floor: float = 0.0012,
+    dilate_frames: int = 2,
+    min_voiced_sec: float = 0.32,
+) -> np.ndarray:
+    """Extract concatenated high-SNR voiced frames to prevent ambient noise from diluting CAM++ embeddings."""
+    arr = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+    frame = max(1, int(16000 * frame_ms / 1000))
+    n_frames = arr.size // frame
+    if n_frames < 15:
+        return trim_silence(arr, frame_ms=frame_ms, rms_floor=rms_floor)
+    trimmed = arr[: n_frames * frame].reshape(n_frames, frame)
+    rms = np.sqrt(np.mean(trimmed * trimmed, axis=1) + 1e-12)
+    noise_floor = float(np.percentile(rms, 15))
+    speech_level = float(np.percentile(rms, 92))
+    if speech_level <= rms_floor or speech_level <= noise_floor * 1.35:
+        return trim_silence(arr, frame_ms=frame_ms, rms_floor=rms_floor)
+    thresh = max(rms_floor, speech_level * 0.14, min(speech_level * 0.48, noise_floor * 1.65))
+    mask = rms >= thresh
+    if dilate_frames > 0 and np.any(mask):
+        kernel = np.ones(2 * dilate_frames + 1, dtype=np.int32)
+        mask = np.convolve(mask.astype(np.int32), kernel, mode="same") > 0
+    selected = trimmed[mask].reshape(-1)
+    if selected.size >= int(16000 * min_voiced_sec):
+        return selected.astype(np.float32, copy=True)
+    return trim_silence(arr, frame_ms=frame_ms, rms_floor=rms_floor)
 
 
 def extract_embedding(extractor, audio_16k: np.ndarray) -> np.ndarray | None:

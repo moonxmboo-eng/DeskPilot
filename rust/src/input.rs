@@ -809,6 +809,29 @@ fn send_chord(codes: &[WORD]) -> Result<(), String> {
     main_res.and(up_res)
 }
 
+/// Fast-path vertical scroll directly to the foreground external window (<5ms).
+pub fn fastpath_scroll(delta: i32) -> Result<(), String> {
+    if is_paused() {
+        return Err("已暂停输入".into());
+    }
+    unsafe {
+        restore_last_external();
+    }
+    send_packet(&[mouse_input(MOUSEEVENTF_WHEEL, 0, 0, delta as DWORD)], false)
+}
+
+/// Fast-path hotkey chord directly to the foreground external window (<5ms).
+pub fn fastpath_hotkey(keys: &str) -> Result<(), String> {
+    if is_paused() {
+        return Err("已暂停输入".into());
+    }
+    let codes = parse_chord(&Json::Str(keys.to_string()))?;
+    unsafe {
+        restore_last_external();
+    }
+    send_chord(&codes)
+}
+
 // Keep a clipboard handle only while copying. Do not replace images, files
 // or rich clipboard formats, or overwrite a clipboard changed by the user.
 struct ClipboardOwner(HWND);

@@ -28,5 +28,19 @@
     "voice": "mimo_default",
     "style": "",
     "fallback_sapi": true
+  },
+  "cloud_asr": {
+    "enabled": false,
+    "mode": "auto",
+    "provider": "modelbest",
+    "api_key": "",
+    "ws_url": "wss://api.modelbest.cn/v1/realtime?model=MiniCPM-o-5.5&mode=audio",
+    "model": "MiniCPM-o-5.5",
+    "gpu_util_threshold": 70.0,
+    "vram_util_threshold": 80.0,
+    "cpu_util_threshold": 75.0,
+    "local_slow_ms": 1200.0,
+    "timeout_sec": 8.0,
+    "fallback_local": true
   }
 }

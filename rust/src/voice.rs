@@ -104,6 +104,41 @@ impl Default for VoiceTtsConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceCloudAsrConfig {
+    pub enabled: bool,
+    pub mode: String,
+    pub provider: String,
+    pub api_key: String,
+    pub ws_url: String,
+    pub model: String,
+    pub gpu_util_threshold: f64,
+    pub vram_util_threshold: f64,
+    pub cpu_util_threshold: f64,
+    pub local_slow_ms: f64,
+    pub timeout_sec: f64,
+    pub fallback_local: bool,
+}
+
+impl Default for VoiceCloudAsrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: "auto".into(),
+            provider: "modelbest".into(),
+            api_key: String::new(),
+            ws_url: "wss://api.modelbest.cn/v1/realtime?model=MiniCPM-o-5.5&mode=audio".into(),
+            model: "MiniCPM-o-5.5".into(),
+            gpu_util_threshold: 70.0,
+            vram_util_threshold: 80.0,
+            cpu_util_threshold: 75.0,
+            local_slow_ms: 1200.0,
+            timeout_sec: 8.0,
+            fallback_local: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VoiceConfig {
     pub schema: i64,
@@ -117,7 +152,11 @@ pub struct VoiceConfig {
     pub speaker_policy: String,
     pub context_mode: String,
     pub log_text: bool,
+    pub pace: String,
+    pub activation: String,
+    pub fast_commands: bool,
     pub tts: VoiceTtsConfig,
+    pub cloud_asr: VoiceCloudAsrConfig,
 }
 
 impl Default for VoiceConfig {
@@ -134,7 +173,11 @@ impl Default for VoiceConfig {
             speaker_policy: "preserve_owner_lock".into(),
             context_mode: "off".into(),
             log_text: false,
+            pace: "fast".into(),
+            activation: "tap".into(),
+            fast_commands: true,
             tts: VoiceTtsConfig::default(),
+            cloud_asr: VoiceCloudAsrConfig::default(),
         }
     }
 }
@@ -174,7 +217,11 @@ impl VoiceConfig {
                         | "speaker_policy"
                         | "context_mode"
                         | "log_text"
+                        | "pace"
+                        | "activation"
+                        | "fast_commands"
                         | "tts"
+                        | "cloud_asr"
                 ) {
                     return Err(format!("voice_config.json 包含未知字段: {}", k));
                 }
@@ -195,15 +242,15 @@ impl VoiceConfig {
         }
         if let Some(p) = val.get("profile") {
             let s = p.as_str().ok_or("voice_config.json 字段 profile 必须是字符串")?;
-            if !matches!(s, "qwen-0.6b" | "qwen-1.7b") {
-                return Err(format!("voice_config.json 非法 profile: {} (仅允许 qwen-0.6b / qwen-1.7b)", s));
+            if !matches!(s, "sensevoice" | "qwen-0.6b" | "qwen-1.7b") {
+                return Err(format!("voice_config.json 非法 profile: {} (仅允许 sensevoice / qwen-0.6b / qwen-1.7b)", s));
             }
             cfg.profile = s.to_string();
         }
         if let Some(d) = val.get("device") {
             let s = d.as_str().ok_or("voice_config.json 字段 device 必须是字符串")?;
-            if !s.starts_with("cuda:") {
-                return Err(format!("voice_config.json 非法 device: {} (仅允许 cuda:N)", s));
+            if s != "cpu" && !s.starts_with("cuda:") {
+                return Err(format!("voice_config.json 非法 device: {} (仅允许 cpu / cuda:N)", s));
             }
             cfg.device = s.to_string();
         }
@@ -272,6 +319,23 @@ impl VoiceConfig {
         }
         if let Some(b) = val.get("log_text") {
             cfg.log_text = b.as_bool().ok_or("voice_config.json 字段 log_text 必须是布尔值")?;
+        }
+        if let Some(p) = val.get("pace") {
+            let s = p.as_str().ok_or("voice_config.json 字段 pace 必须是字符串")?;
+            if !matches!(s, "fast" | "relaxed") {
+                return Err(format!("voice_config.json 非法 pace: {} (仅允许 fast / relaxed)", s));
+            }
+            cfg.pace = s.to_string();
+        }
+        if let Some(a) = val.get("activation") {
+            let s = a.as_str().ok_or("voice_config.json 字段 activation 必须是字符串")?;
+            if !matches!(s, "tap" | "hold") {
+                return Err(format!("voice_config.json 非法 activation: {} (仅允许 tap / hold)", s));
+            }
+            cfg.activation = s.to_string();
+        }
+        if let Some(fc) = val.get("fast_commands") {
+            cfg.fast_commands = fc.as_bool().ok_or("voice_config.json 字段 fast_commands 必须是布尔值")?;
         }
         if let Some(tts) = val.get("tts") {
             let Json::Obj(entries) = tts else {
@@ -383,6 +447,94 @@ impl VoiceConfig {
                     .ok_or("voice_config.json 字段 tts.fallback_sapi 必须是布尔值")?;
             }
         }
+        if let Some(ca) = val.get("cloud_asr") {
+            let Json::Obj(entries) = ca else {
+                return Err("voice_config.json 字段 cloud_asr 必须是对象".into());
+            };
+            for (k, _) in entries {
+                if !matches!(
+                    k.as_str(),
+                    "enabled"
+                        | "mode"
+                        | "provider"
+                        | "api_key"
+                        | "ws_url"
+                        | "model"
+                        | "gpu_util_threshold"
+                        | "vram_util_threshold"
+                        | "cpu_util_threshold"
+                        | "local_slow_ms"
+                        | "timeout_sec"
+                        | "fallback_local"
+                ) {
+                    return Err(format!("voice_config.json 字段 cloud_asr 包含未知字段: {}", k));
+                }
+            }
+            if let Some(v) = ca.get("enabled") {
+                cfg.cloud_asr.enabled = v.as_bool().ok_or("voice_config.json 字段 cloud_asr.enabled 必须是布尔值")?;
+            }
+            if let Some(v) = ca.get("mode") {
+                let s = v.as_str().ok_or("voice_config.json 字段 cloud_asr.mode 必须是字符串")?;
+                if !matches!(s, "auto" | "cloud" | "local") {
+                    return Err(format!("voice_config.json 非法 cloud_asr.mode: {} (仅允许 auto / cloud / local)", s));
+                }
+                cfg.cloud_asr.mode = s.to_string();
+            }
+            if let Some(v) = ca.get("provider") {
+                cfg.cloud_asr.provider = v.as_str().ok_or("voice_config.json 字段 cloud_asr.provider 必须是字符串")?.to_string();
+            }
+            if let Some(v) = ca.get("api_key") {
+                cfg.cloud_asr.api_key = v.as_str().ok_or("voice_config.json 字段 cloud_asr.api_key 必须是字符串")?.trim().to_string();
+            }
+            if let Some(v) = ca.get("ws_url") {
+                let s = v.as_str().ok_or("voice_config.json 字段 cloud_asr.ws_url 必须是字符串")?.trim();
+                if !(s.starts_with("wss://") || s.starts_with("ws://")) {
+                    return Err(format!("voice_config.json 非法 cloud_asr.ws_url: {}", s));
+                }
+                cfg.cloud_asr.ws_url = s.to_string();
+            }
+            if let Some(v) = ca.get("model") {
+                cfg.cloud_asr.model = v.as_str().ok_or("voice_config.json 字段 cloud_asr.model 必须是字符串")?.trim().to_string();
+            }
+            if let Some(v) = ca.get("gpu_util_threshold") {
+                let n = v.as_f64().ok_or("voice_config.json 字段 cloud_asr.gpu_util_threshold 必须是数字")?;
+                if !(10.0..=100.0).contains(&n) {
+                    return Err(format!("voice_config.json 字段 cloud_asr.gpu_util_threshold 越界: {}", n));
+                }
+                cfg.cloud_asr.gpu_util_threshold = n;
+            }
+            if let Some(v) = ca.get("vram_util_threshold") {
+                let n = v.as_f64().ok_or("voice_config.json 字段 cloud_asr.vram_util_threshold 必须是数字")?;
+                if !(10.0..=100.0).contains(&n) {
+                    return Err(format!("voice_config.json 字段 cloud_asr.vram_util_threshold 越界: {}", n));
+                }
+                cfg.cloud_asr.vram_util_threshold = n;
+            }
+            if let Some(v) = ca.get("cpu_util_threshold") {
+                let n = v.as_f64().ok_or("voice_config.json 字段 cloud_asr.cpu_util_threshold 必须是数字")?;
+                if !(10.0..=100.0).contains(&n) {
+                    return Err(format!("voice_config.json 字段 cloud_asr.cpu_util_threshold 越界: {}", n));
+                }
+                cfg.cloud_asr.cpu_util_threshold = n;
+            }
+            if let Some(v) = ca.get("local_slow_ms") {
+                let n = v.as_f64().ok_or("voice_config.json 字段 cloud_asr.local_slow_ms 必须是数字")?;
+                if !(200.0..=10000.0).contains(&n) {
+                    return Err(format!("voice_config.json 字段 cloud_asr.local_slow_ms 越界: {}", n));
+                }
+                cfg.cloud_asr.local_slow_ms = n;
+            }
+            if let Some(v) = ca.get("timeout_sec") {
+                let n = v.as_f64().ok_or("voice_config.json 字段 cloud_asr.timeout_sec 必须是数字")?;
+                if !(2.0..=30.0).contains(&n) {
+                    return Err(format!("voice_config.json 字段 cloud_asr.timeout_sec 越界: {}", n));
+                }
+                cfg.cloud_asr.timeout_sec = n;
+            }
+            if let Some(v) = ca.get("fallback_local") {
+                cfg.cloud_asr.fallback_local = v.as_bool().ok_or("voice_config.json 字段 cloud_asr.fallback_local 必须是布尔值")?;
+            }
+        }
         Ok(cfg)
     }
 
@@ -403,7 +555,7 @@ impl VoiceConfig {
             tts_fields.push(("style", Json::Str(self.tts.style.clone())));
             tts_fields.push(("fallback_sapi", Json::Bool(self.tts.fallback_sapi)));
         }
-        let obj = Json::obj(vec![
+        let mut root_fields = vec![
             ("schema", Json::Num(self.schema as f64)),
             ("preload", Json::Bool(self.preload)),
             ("profile", Json::Str(self.profile.clone())),
@@ -423,8 +575,31 @@ impl VoiceConfig {
             ("speaker_policy", Json::Str("preserve_owner_lock".into())),
             ("context_mode", Json::Str(self.context_mode.clone())),
             ("log_text", Json::Bool(self.log_text)),
+            ("pace", Json::Str(self.pace.clone())),
+            ("activation", Json::Str(self.activation.clone())),
+            ("fast_commands", Json::Bool(self.fast_commands)),
             ("tts", Json::obj(tts_fields)),
-        ]);
+        ];
+        if self.cloud_asr.enabled || !self.cloud_asr.api_key.is_empty() {
+            root_fields.push((
+                "cloud_asr",
+                Json::obj(vec![
+                    ("enabled", Json::Bool(self.cloud_asr.enabled)),
+                    ("mode", Json::Str(self.cloud_asr.mode.clone())),
+                    ("provider", Json::Str(self.cloud_asr.provider.clone())),
+                    ("api_key", Json::Str(self.cloud_asr.api_key.clone())),
+                    ("ws_url", Json::Str(self.cloud_asr.ws_url.clone())),
+                    ("model", Json::Str(self.cloud_asr.model.clone())),
+                    ("gpu_util_threshold", Json::Num(self.cloud_asr.gpu_util_threshold)),
+                    ("vram_util_threshold", Json::Num(self.cloud_asr.vram_util_threshold)),
+                    ("cpu_util_threshold", Json::Num(self.cloud_asr.cpu_util_threshold)),
+                    ("local_slow_ms", Json::Num(self.cloud_asr.local_slow_ms)),
+                    ("timeout_sec", Json::Num(self.cloud_asr.timeout_sec)),
+                    ("fallback_local", Json::Bool(self.cloud_asr.fallback_local)),
+                ]),
+            ));
+        }
+        let obj = Json::obj(root_fields);
         let path = app_dir.join("voice_config.json");
         let tmp = app_dir.join("voice_config.json.tmp");
         fs::write(&tmp, obj.to_string_pretty()).map_err(|e| format!("写入 voice_config.json.tmp 失败: {}", e))?;
@@ -494,6 +669,12 @@ pub enum VoiceEvent {
         active: bool,
         text: String,
     },
+    SpeechStart,
+    Level(f32),
+    Settling {
+        remaining_ms: u32,
+    },
+    Continued,
     Partial(String),
     Review {
         text: String,
@@ -513,6 +694,7 @@ pub enum VoiceEvent {
 struct GateState {
     generation: u64,
     session: u64,
+    flushing_session: Option<(u64, Instant)>,
     listen_epoch: u64,
     mic_state: MicState,
     model_state: ModelState,
@@ -532,6 +714,7 @@ struct GateState {
 
 impl GateState {
     fn status_text(&self) -> String {
+        let ready_tag = if self.profile == "sensevoice" { "极速就绪" } else { "GPU 就绪" };
         match (&self.model_state, &self.mic_state) {
             (ModelState::Unloaded, _) => format!("语音已卸载 · {}", self.profile),
             (ModelState::Unloading, _) => "正在释放语音模型…".into(),
@@ -539,7 +722,7 @@ impl GateState {
             (ModelState::Error, _) => format!("语音故障 · {}", self.profile),
             (ModelState::Degraded, MicState::Listening) => format!("仅预览（可手动提交）· {}", self.profile),
             (ModelState::Degraded, _) => format!("仅预览·麦克风关闭 · {}", self.profile),
-            (ModelState::Ready, MicState::Closed) => format!("GPU 就绪·麦克风关闭 · {}", self.profile),
+            (ModelState::Ready, MicState::Closed) => format!("{}·麦克风关闭 · {}", ready_tag, self.profile),
             (ModelState::Ready, MicState::Opening) => format!("正在打开麦克风… · {}", self.profile),
             (ModelState::Ready, MicState::Listening) => format!("正在聆听 · {} (说「停」急停)", self.profile),
             (ModelState::Ready, MicState::Closing) => format!("正在关闭麦克风… · {}", self.profile),
@@ -609,6 +792,7 @@ impl VoiceController {
             gate: Mutex::new(GateState {
                 generation: 0,
                 session: 0,
+                flushing_session: None,
                 listen_epoch: 0,
                 mic_state: MicState::Closed,
                 model_state: ModelState::Unloaded,
@@ -712,6 +896,73 @@ impl VoiceController {
         let mut cfg = self.config.lock().unwrap();
         cfg.tts = tts;
         cfg.save_atomic(&self.app_dir)
+    }
+
+    /// Hot-switch VAD speaking pace (`fast` 288ms / `relaxed` 620ms) without reloading ASR models.
+    pub fn set_pace(&self, pace: &str) -> Result<(), String> {
+        if !matches!(pace, "fast" | "relaxed") {
+            return Err(format!("不支持的语速模式: {}", pace));
+        }
+        let (s_ms, p_ms, t_ms) = if pace == "relaxed" { (620, 384, 128) } else { (288, 320, 64) };
+        {
+            let mut cfg = self.config.lock().unwrap();
+            cfg.pace = pace.to_string();
+            cfg.vad.silence_ms = s_ms;
+            cfg.vad.preroll_ms = p_ms;
+            cfg.vad.tail_ms = t_ms;
+            cfg.save_atomic(&self.app_dir)?;
+        }
+        let gen = self.gate.lock().unwrap().generation;
+        if gen > 0 {
+            let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst) + 1;
+            let msg = Json::obj(vec![
+                ("v", Json::Num(PROTOCOL_VERSION as f64)),
+                ("kind", Json::Str("set_pace".into())),
+                ("generation", Json::Num(gen as f64)),
+                ("request_id", Json::Num(req_id as f64)),
+                ("pace", Json::Str(pace.to_string())),
+            ]);
+            let _ = self.send_json_to_gen(gen, &msg);
+        }
+        Ok(())
+    }
+
+    pub fn set_activation(&self, activation: &str) -> Result<(), String> {
+        if !matches!(activation, "tap" | "hold") {
+            return Err(format!("不支持的唤醒方式: {}", activation));
+        }
+        let mut cfg = self.config.lock().unwrap();
+        cfg.activation = activation.to_string();
+        cfg.save_atomic(&self.app_dir)
+    }
+
+    pub fn set_fast_commands(&self, enabled: bool) -> Result<(), String> {
+        let mut cfg = self.config.lock().unwrap();
+        cfg.fast_commands = enabled;
+        cfg.save_atomic(&self.app_dir)
+    }
+
+    /// Hold-to-Talk release: close mic while flushing any active speech utterance.
+    pub fn stop_and_flush_mic(self: &Arc<Self>) {
+        let (gen, old_sess, close_le) = {
+            let mut g = self.gate.lock().unwrap();
+            self.bump_user_intent_epoch();
+            g.desired_listening = false;
+            g.listen_epoch += 1;
+            let s = g.session;
+            g.session = 0;
+            if s > 0 {
+                g.flushing_session = Some((s, Instant::now() + Duration::from_secs(5)));
+            }
+            if matches!(g.mic_state, MicState::Opening | MicState::Listening) {
+                g.mic_state = MicState::Closing;
+            }
+            (g.generation, s, g.listen_epoch)
+        };
+        self.emit_state();
+        if gen > 0 && old_sess > 0 {
+            let _ = self.send_listen_cmd_with_flush(gen, old_sess, false, close_le, true);
+        }
     }
 
     #[cfg(test)]
@@ -848,6 +1099,10 @@ impl VoiceController {
 
     pub fn mic_state(&self) -> MicState {
         self.gate.lock().unwrap().mic_state.clone()
+    }
+
+    pub fn active_profile(&self) -> String {
+        self.gate.lock().unwrap().profile.clone()
     }
 
     pub fn is_active(&self) -> bool {
@@ -1036,7 +1291,7 @@ impl VoiceController {
     }
 
     pub fn switch_model(self: &Arc<Self>, profile: &str) {
-        if !matches!(profile, "qwen-0.6b" | "qwen-1.7b") {
+        if !matches!(profile, "sensevoice" | "qwen-0.6b" | "qwen-1.7b") {
             (self.on_event)(VoiceEvent::Error(format!("不支持的模型规格：{}", profile)));
             return;
         }
@@ -1045,7 +1300,12 @@ impl VoiceController {
 
     fn do_switch_model(self: &Arc<Self>, prof: String) {
         self.user_intent_epoch.fetch_add(1, Ordering::SeqCst);
-        let device = self.config.lock().unwrap().device.clone();
+        let device = if prof == "sensevoice" {
+            "cpu".to_string()
+        } else {
+            let cur = self.config.lock().unwrap().device.clone();
+            if cur.starts_with("cuda:") { cur } else { "cuda:0".to_string() }
+        };
         let gen = {
             let mut g = self.gate.lock().unwrap();
             g.desired_listening = false;
@@ -1053,6 +1313,7 @@ impl VoiceController {
             g.session = 0;
             g.mic_state = MicState::Closed;
             g.pending_profile = Some(prof.clone());
+            g.profile = prof.clone();
             g.model_state = ModelState::Loading;
             g.generation
         };
@@ -1153,6 +1414,10 @@ impl VoiceController {
     /// Any stale open command whose `cmd_listen_epoch < gate.listen_epoch` (or arrives while
     /// `tts_active` / `!desired_listening`) is deterministically dropped before reaching the worker.
     fn send_listen_cmd(&self, gen: u64, sess: u64, enabled: bool, cmd_listen_epoch: u64) -> Result<(), String> {
+        self.send_listen_cmd_with_flush(gen, sess, enabled, cmd_listen_epoch, false)
+    }
+
+    fn send_listen_cmd_with_flush(&self, gen: u64, sess: u64, enabled: bool, cmd_listen_epoch: u64, flush: bool) -> Result<(), String> {
         let _ls = self.listen_send_lock.lock().unwrap();
         if enabled {
             let g = self.gate.lock().unwrap();
@@ -1169,7 +1434,7 @@ impl VoiceController {
             }
         }
         let req_id = self.next_req_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let msg = Json::obj(vec![
+        let mut fields = vec![
             ("v", Json::Num(PROTOCOL_VERSION as f64)),
             ("kind", Json::Str("listen".into())),
             ("generation", Json::Num(gen as f64)),
@@ -1177,7 +1442,11 @@ impl VoiceController {
             ("session", Json::Num(sess as f64)),
             ("listen_epoch", Json::Num(cmd_listen_epoch as f64)),
             ("enabled", Json::Bool(enabled)),
-        ]);
+        ];
+        if flush {
+            fields.push(("flush", Json::Bool(true)));
+        }
+        let msg = Json::obj(fields);
         #[cfg(test)]
         {
             let sink = self.test_sink.lock().unwrap().clone();
@@ -1251,6 +1520,7 @@ impl VoiceController {
             }
             g.listen_epoch += 1;
             g.session = s;
+            g.flushing_session = None;
             g.mic_state = MicState::Opening;
             (g.generation, s, g.listen_epoch)
         };
@@ -1469,6 +1739,7 @@ impl VoiceController {
             ("asr_denoise", Json::Bool(cfg.asr_denoise)),
             ("speaker_policy", Json::Str("preserve_owner_lock".into())),
             ("log_text", Json::Bool(cfg.log_text)),
+            ("pace", Json::Str(cfg.pace)),
             (
                 "vad",
                 Json::obj(vec![
@@ -1476,6 +1747,23 @@ impl VoiceController {
                     ("preroll_ms", Json::Num(cfg.vad.preroll_ms as f64)),
                     ("silence_ms", Json::Num(cfg.vad.silence_ms as f64)),
                     ("tail_ms", Json::Num(cfg.vad.tail_ms as f64)),
+                ]),
+            ),
+            (
+                "cloud_asr",
+                Json::obj(vec![
+                    ("enabled", Json::Bool(cfg.cloud_asr.enabled)),
+                    ("mode", Json::Str(cfg.cloud_asr.mode)),
+                    ("provider", Json::Str(cfg.cloud_asr.provider)),
+                    ("api_key", Json::Str(cfg.cloud_asr.api_key)),
+                    ("ws_url", Json::Str(cfg.cloud_asr.ws_url)),
+                    ("model", Json::Str(cfg.cloud_asr.model)),
+                    ("gpu_util_threshold", Json::Num(cfg.cloud_asr.gpu_util_threshold)),
+                    ("vram_util_threshold", Json::Num(cfg.cloud_asr.vram_util_threshold)),
+                    ("cpu_util_threshold", Json::Num(cfg.cloud_asr.cpu_util_threshold)),
+                    ("local_slow_ms", Json::Num(cfg.cloud_asr.local_slow_ms)),
+                    ("timeout_sec", Json::Num(cfg.cloud_asr.timeout_sec)),
+                    ("fallback_local", Json::Bool(cfg.cloud_asr.fallback_local)),
                 ]),
             ),
         ]);
@@ -1581,17 +1869,36 @@ impl VoiceController {
                 let device = obj.get("device").and_then(|v| v.as_str()).unwrap_or("cuda:0").to_string();
                 let load_count = obj.get("load_count").and_then(|v| v.as_i64()).unwrap_or(1) as u64;
                 let spk_ready = obj.get("speaker_ready").and_then(|v| v.as_bool()).unwrap_or(false);
-                let persist_prof = {
+                let (stale_ready, persist_prof) = {
                     let mut g = self.gate.lock().unwrap();
-                    let was_switch = g.pending_profile.take();
-                    g.model_state = ModelState::Ready;
-                    g.mic_state = MicState::Closed;
-                    g.profile = profile.clone();
-                    g.device = device;
-                    g.load_count = load_count;
-                    g.speaker_ready = spk_ready;
-                    was_switch.map(|_| profile)
+                    if let Some(ref want) = g.pending_profile {
+                        if want != &profile {
+                            // An older init/switch finished before the queued switch_model(want).
+                            // Keep waiting for the target profile's ready event instead of consuming pending_profile.
+                            (true, None)
+                        } else {
+                            g.pending_profile = None;
+                            g.model_state = ModelState::Ready;
+                            g.mic_state = MicState::Closed;
+                            g.profile = profile.clone();
+                            g.device = device;
+                            g.load_count = load_count;
+                            g.speaker_ready = spk_ready;
+                            (false, Some(profile))
+                        }
+                    } else {
+                        g.model_state = ModelState::Ready;
+                        g.mic_state = MicState::Closed;
+                        g.profile = profile.clone();
+                        g.device = device;
+                        g.load_count = load_count;
+                        g.speaker_ready = spk_ready;
+                        (false, None)
+                    }
                 };
+                if stale_ready {
+                    return;
+                }
                 if let Some(p) = persist_prof {
                     let mut cfg = self.config.lock().unwrap();
                     cfg.profile = p;
@@ -1675,6 +1982,49 @@ impl VoiceController {
                     (self.on_event)(VoiceEvent::StopWord(text));
                 }
             }
+            "speech_start" => {
+                let sess = obj.get("session").and_then(|v| v.as_i64()).filter(|&n| n >= 0).unwrap_or(0) as u64;
+                let ok = {
+                    let g = self.gate.lock().unwrap();
+                    sess != 0 && sess == g.session && g.mic_state == MicState::Listening
+                };
+                if ok {
+                    (self.on_event)(VoiceEvent::SpeechStart);
+                }
+            }
+            "level" => {
+                let sess = obj.get("session").and_then(|v| v.as_i64()).filter(|&n| n >= 0).unwrap_or(0) as u64;
+                let lvl = obj.get("level").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+                let ok = {
+                    let g = self.gate.lock().unwrap();
+                    sess != 0 && sess == g.session && g.mic_state == MicState::Listening
+                };
+                if ok {
+                    (self.on_event)(VoiceEvent::Level(lvl));
+                }
+            }
+            "settling" => {
+                let sess = obj.get("session").and_then(|v| v.as_i64()).filter(|&n| n >= 0).unwrap_or(0) as u64;
+                let rem = obj.get("remaining_ms").and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, 5000) as u32;
+                let ok = {
+                    let g = self.gate.lock().unwrap();
+                    sess != 0 && sess == g.session && g.mic_state == MicState::Listening
+                };
+                if ok {
+                    (self.on_event)(VoiceEvent::Settling { remaining_ms: rem });
+                }
+            }
+            "continued" => {
+                let sess = obj.get("session").and_then(|v| v.as_i64()).filter(|&n| n >= 0).unwrap_or(0) as u64;
+                let ok = {
+                    let g = self.gate.lock().unwrap();
+                    sess != 0 && sess == g.session && g.mic_state == MicState::Listening
+                };
+                if ok {
+                    (self.on_event)(VoiceEvent::Continued);
+                }
+            }
+            "pace" => {}
             "partial" => {
                 let sess = obj.get("session").and_then(|v| v.as_i64()).filter(|&n| n >= 0).unwrap_or(0) as u64;
                 let utt = obj.get("utt").and_then(|v| v.as_i64()).filter(|&n| n >= 0).unwrap_or(0) as u64;
@@ -1710,7 +2060,10 @@ impl VoiceController {
                 let text = obj.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
                 let speaker = obj.get("speaker").and_then(|v| v.as_str()).unwrap_or("");
                 let source = obj.get("source").and_then(|v| v.as_str()).unwrap_or("");
-                if text.is_empty() || speaker != "pass" || !matches!(source, "qwen-0.6b" | "qwen-1.7b") {
+                let valid_source = matches!(source, "sensevoice" | "sensevoice(spec)" | "qwen-0.6b" | "qwen-1.7b")
+                    || source.starts_with("MiniCPM-o-5.5")
+                    || source.starts_with("cloud:");
+                if text.is_empty() || speaker != "pass" || !valid_source {
                     return;
                 }
                 let epoch = (self.cancel_epoch_fn)();
@@ -1718,10 +2071,14 @@ impl VoiceController {
                 let ticket = {
                     let mut g = self.gate.lock().unwrap();
                     let key = (reader_gen, sess, utt);
-                    if sess == 0
-                        || sess != g.session
-                        || g.mic_state != MicState::Listening
-                        || !g.desired_listening
+                    let live_ok = sess != 0
+                        && sess == g.session
+                        && g.mic_state == MicState::Listening
+                        && g.desired_listening;
+                    let flush_ok = sess != 0
+                        && g.flushing_session
+                            .is_some_and(|(fs, until)| fs == sess && Instant::now() <= until);
+                    if (!live_ok && !flush_ok)
                         || g.awaiting_session_reset
                         || g.stopped_utts.contains(&key)
                         || g.submitted_utts.contains(&key)
@@ -1732,6 +2089,9 @@ impl VoiceController {
                         if seq <= prev {
                             None
                         } else {
+                            if flush_ok {
+                                g.flushing_session = None;
+                            }
                             g.last_seq.insert(key, seq);
                             g.submitted_utts.insert(key);
                             let timings = obj.get("timings").map(|tm| {
@@ -2336,5 +2696,96 @@ mod tests {
             }
             vc.shutdown();
         }
+    }
+
+    #[test]
+    fn voice_switch_while_loading_ignores_stale_init_ready_and_persists_target() {
+        let dir = std::env::temp_dir().join(format!("dp_vsw_race_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let cb: Arc<dyn Fn(VoiceEvent) + Send + Sync> = Arc::new(move |ev| events.lock().unwrap().push(ev));
+        let vc = VoiceController::new(dir.clone(), dir.clone(), cb, Arc::new(|| 0));
+        {
+            let mut cfg = vc.config.lock().unwrap();
+            cfg.profile = "qwen-1.7b".into();
+            cfg.save_atomic(&dir).unwrap();
+        }
+        {
+            let mut g = vc.gate.lock().unwrap();
+            g.generation = 1;
+            g.profile = "qwen-0.6b".into();
+            g.pending_profile = Some("qwen-0.6b".into());
+            g.model_state = ModelState::Loading;
+        }
+        // Stale init ready(qwen-1.7b) arrives first: must NOT consume pending_profile or save 1.7b.
+        vc.handle_protocol_line(
+            1,
+            r#"{"v":2,"kind":"ready","generation":1,"request_id":1,"profile":"qwen-1.7b","device":"cuda:0","mic":"closed","load_count":1}"#,
+        );
+        assert_eq!(vc.model_state(), ModelState::Loading);
+        assert_eq!(vc.active_profile(), "qwen-0.6b");
+        assert_eq!(VoiceConfig::load(&dir).unwrap().profile, "qwen-1.7b");
+
+        // Target switch_model ready(qwen-0.6b) arrives: must transition to Ready and persist qwen-0.6b.
+        vc.handle_protocol_line(
+            1,
+            r#"{"v":2,"kind":"ready","generation":1,"request_id":2,"profile":"qwen-0.6b","device":"cuda:0","mic":"closed","load_count":2}"#,
+        );
+        assert_eq!(vc.model_state(), ModelState::Ready);
+        assert_eq!(vc.active_profile(), "qwen-0.6b");
+        assert_eq!(VoiceConfig::load(&dir).unwrap().profile, "qwen-0.6b");
+        vc.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_cloud_asr_config_and_final_source_accepted() {
+        let cfg = VoiceConfig::parse_and_validate(
+            r#"{"schema":1,"profile":"qwen-0.6b","cloud_asr":{"enabled":true,"mode":"auto","provider":"modelbest","api_key":"sk-test","gpu_util_threshold":70,"vram_util_threshold":80,"cpu_util_threshold":75,"local_slow_ms":1200,"timeout_sec":8,"fallback_local":true}}"#,
+        )
+        .expect("cloud_asr config should parse");
+        assert!(cfg.cloud_asr.enabled);
+        assert_eq!(cfg.cloud_asr.mode, "auto");
+        assert_eq!(cfg.cloud_asr.provider, "modelbest");
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let vc = mk_controller(Arc::clone(&events));
+        vc.force_test_mic_state(2, 1, ModelState::Ready, MicState::Listening, true);
+        vc.handle_protocol_line(
+            2,
+            r#"{"v":2,"kind":"final","generation":2,"session":1,"utt":1,"seq":1,"text":"开大招","speaker":"pass","source":"MiniCPM-o-5.5(gpu=88%)"}"#,
+        );
+        let got = events.lock().unwrap().iter().any(|e| matches!(e, VoiceEvent::Final { text, .. } if text == "开大招"));
+        assert!(got, "cloud ASR final event must be accepted");
+        vc.shutdown();
+    }
+
+    #[test]
+    fn voice_sensevoice_profile_and_speech_start_accepted() {
+        let cfg = VoiceConfig::parse_and_validate(
+            r#"{"schema":1,"profile":"sensevoice","device":"cpu","vad":{"threshold":0.5,"preroll_ms":320,"silence_ms":288,"tail_ms":64}}"#,
+        )
+        .expect("sensevoice cpu config should parse");
+        assert_eq!(cfg.profile, "sensevoice");
+        assert_eq!(cfg.device, "cpu");
+        assert_eq!(cfg.vad.silence_ms, 288);
+        assert_eq!(cfg.vad.tail_ms, 64);
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let vc = mk_controller(Arc::clone(&events));
+        vc.force_test_mic_state(2, 1, ModelState::Ready, MicState::Listening, true);
+        vc.handle_protocol_line(
+            2,
+            r#"{"v":2,"kind":"speech_start","generation":2,"session":1,"utt":1}"#,
+        );
+        vc.handle_protocol_line(
+            2,
+            r#"{"v":2,"kind":"final","generation":2,"session":1,"utt":1,"seq":2,"text":"打开记事本","speaker":"pass","source":"sensevoice"}"#,
+        );
+        let evs = events.lock().unwrap();
+        assert!(evs.iter().any(|e| matches!(e, VoiceEvent::SpeechStart)), "speech_start must emit VoiceEvent::SpeechStart");
+        assert!(evs.iter().any(|e| matches!(e, VoiceEvent::Final { text, ticket } if text == "打开记事本" && ticket.source == "sensevoice")), "sensevoice final must be accepted");
+        vc.shutdown();
     }
 }

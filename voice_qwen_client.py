@@ -25,6 +25,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000 if sys.platform == "win32" else 0
 MAX_QUEUE_DEPTH = 2  # plus 1 in-flight = max 3 total
 
 _STRIP_ENV_PREFIXES = ("OPENAI_", "DEEPSEEK_", "ANTHROPIC_", "GEMINI_", "CODEX_", "AZURE_OPENAI_")
@@ -155,7 +156,7 @@ class QwenClient:
             stderr=subprocess.PIPE,
             env=env,
             cwd=str(self.resource_root),
-            creationflags=CREATE_NO_WINDOW,
+            creationflags=CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS,
             bufsize=0,
         )
         self._reader_thread = threading.Thread(target=self._read_stdout, daemon=True)

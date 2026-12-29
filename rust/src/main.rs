@@ -5,10 +5,12 @@ mod codex_bridge;
 mod daemon;
 mod input;
 mod json;
+mod memory;
 mod tts;
 mod tts_mimo;
 mod ui;
 mod voice;
+mod voice_fastpath;
 mod win32;
 
 use std::path::{Path, PathBuf};

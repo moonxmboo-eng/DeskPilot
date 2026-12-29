@@ -6,14 +6,14 @@
 //!   base64-decodes 24kHz 16-bit PCM16LE mono audio, and feeds `waveOutWrite` immediately as chunks arrive.
 //! - Instant cancellation: aborts HTTP stream and calls `waveOutReset` within ~10-20ms, guaranteeing
 //!   `TtsStopStatus::ConfirmedSilent` for half-duplex mic safety.
-//! - Automatic local SAPI fallback if cloud TTS fails (network/timeout/HTTP error) and `fallback_sapi` is enabled.
+//! - Ordinary replies retain optional SAPI fallback. Cloud diagram cues fall back to captions.
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -576,6 +576,16 @@ pub fn speak_mimo_streaming(
     volume: u32,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<TtsSpeakResult, String> {
+    stream_to_player(text, cfg, volume, &OnceLock::new(), is_cancelled)
+}
+
+fn stream_to_player(
+    text: &str,
+    cfg: &VoiceTtsConfig,
+    volume: u32,
+    first_audio: &OnceLock<Instant>,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<TtsSpeakResult, String> {
     let t0 = Instant::now();
     if is_cancelled() {
         return Ok(TtsSpeakResult {
@@ -692,19 +702,8 @@ pub fn speak_mimo_streaming(
         )
     };
     if qok == 0 || status_code != 200 {
-        let mut err_buf = vec![0u8; 512];
-        let mut read_n: DWORD = 0;
-        let _ = unsafe {
-            WinHttpReadData(
-                request.raw(),
-                err_buf.as_mut_ptr() as *mut c_void,
-                err_buf.len() as DWORD,
-                &mut read_n,
-            )
-        };
-        err_buf.truncate(read_n as usize);
-        let snippet = String::from_utf8_lossy(&err_buf);
-        return Err(format!("MiMo HTTP {}: {}", status_code, snippet.trim()));
+        // Do not include service responses that may echo request data.
+        return Err(format!("MiMo HTTP {}", status_code));
     }
 
     let mut parser = SseAudioParser::new();
@@ -773,12 +772,13 @@ pub fn speak_mimo_streaming(
             if player.is_none() {
                 player = Some(WaveOutPlayer::open_24k_mono_pcm16()?);
             }
-            if first_response_ms.is_none() {
-                first_response_ms = Some(t0.elapsed().as_millis() as u64);
-            }
             total_pcm_bytes += pcm.len();
             if let Some(p) = player.as_mut() {
                 p.write_pcm(pcm, volume)?;
+                if first_response_ms.is_none() {
+                    let _ = first_audio.set(Instant::now());
+                    first_response_ms = Some(t0.elapsed().as_millis() as u64);
+                }
             }
         }
 
@@ -803,12 +803,13 @@ pub fn speak_mimo_streaming(
         if player.is_none() {
             player = Some(WaveOutPlayer::open_24k_mono_pcm16()?);
         }
-        if first_response_ms.is_none() {
-            first_response_ms = Some(t0.elapsed().as_millis() as u64);
-        }
         total_pcm_bytes += pcm.len();
         if let Some(p) = player.as_mut() {
             p.write_pcm(pcm, volume)?;
+            if first_response_ms.is_none() {
+                let _ = first_audio.set(Instant::now());
+                first_response_ms = Some(t0.elapsed().as_millis() as u64);
+            }
         }
     }
 
@@ -856,6 +857,19 @@ impl HybridTtsBackend {
     }
 }
 
+// Only change the per-cue copy, leaving ordinary replies and user styles intact.
+fn lesson_config(mut cfg: VoiceTtsConfig, voice: &str) -> VoiceTtsConfig {
+    if cfg.backend == "mimo" && matches!(cfg.model.trim(), "" | "mimo-v2.5-tts") {
+        if voice != "follow" {
+            cfg.voice = voice.into();
+        }
+        if cfg.style.trim().is_empty() {
+            cfg.style = "像坐在学生身边，边画图边一对一讲题。用自然、温暖的语气，语速适中，轻松连贯，重点词稍加重音，转折处短暂停顿，避免播音腔和逐字念稿。".into();
+        }
+    }
+    cfg
+}
+
 impl TtsBackend for HybridTtsBackend {
     fn init(&mut self) -> Result<(), String> {
         // Initialize local SAPI eagerly so fallback is instant if ever needed.
@@ -899,6 +913,38 @@ impl TtsBackend for HybridTtsBackend {
             self.sapi_ready = true;
         }
         self.sapi.speak_segments(segments, rate, volume, is_cancelled)
+    }
+
+    fn speak_narration(
+        &mut self,
+        text: &str,
+        cue: &crate::tts::Narration,
+        rate: i32,
+        volume: u32,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<TtsSpeakResult, String> {
+        let cfg = lesson_config(self.shared_cfg.lock().unwrap().clone(), cue.voice);
+        if cfg.backend != "mimo" {
+            if !self.sapi_ready {
+                self.sapi.init()?;
+                self.sapi_ready = true;
+            }
+            return self.sapi.speak_narration(text, cue, rate, volume, is_cancelled);
+        }
+        let start = Instant::now();
+        match stream_to_player(text, &cfg, volume, &cue.first_audio, is_cancelled) {
+            // Before a successful waveOutWrite no samples can be playing.
+            // Release the microphone permit normally, but report a failed cue
+            // so the lesson switches to captions without changing voice.
+            Err(_) if cue.first_audio.get().is_none() => Ok(TtsSpeakResult {
+                completed: false,
+                cancelled: is_cancelled(),
+                stop_status: TtsStopStatus::ConfirmedSilent,
+                first_response_ms: 0,
+                total_ms: start.elapsed().as_millis() as u64,
+            }),
+            result => result,
+        }
     }
 
     fn teardown(&mut self) {
@@ -958,6 +1004,24 @@ mod tests {
         assert_eq!(msgs[0].get("role").and_then(|v| v.as_str()), Some("user"));
         assert_eq!(msgs[1].get("role").and_then(|v| v.as_str()), Some("assistant"));
         assert_eq!(msgs[1].get("content").and_then(|v| v.as_str()), Some("已打开浏览器"));
+    }
+
+    #[test]
+    fn lesson_preset_only_changes_narration() {
+        let base = VoiceTtsConfig { backend: "mimo".into(), ..Default::default() };
+        let active = lesson_config(base.clone(), "茉莉");
+        let raw = build_mimo_request_body("先看这里。", &active);
+        assert!(raw.contains("茉莉") && raw.contains("一对一讲题"));
+        assert!(raw.contains("\"stream\":true") && raw.contains("pcm16"));
+        assert_eq!(base.voice, "mimo_default");
+        assert!(base.style.is_empty());
+        let custom = VoiceTtsConfig { voice: "白桦".into(), style: "平静".into(), ..base };
+        assert_eq!(lesson_config(custom.clone(), "follow"), custom);
+        assert_eq!(lesson_config(custom.clone(), "苏打").style, "平静");
+        let local = VoiceTtsConfig::default();
+        assert_eq!(lesson_config(local.clone(), "茉莉"), local);
+        let other = VoiceTtsConfig { model: "other".into(), ..custom };
+        assert_eq!(lesson_config(other.clone(), "茉莉"), other);
     }
 
     #[test]

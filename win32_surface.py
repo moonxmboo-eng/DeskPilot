@@ -52,6 +52,8 @@ get_window = bind(user, "GetWindow", hwnd, hwnd, uint)
 owner = bind(user, "GetWindowThreadProcessId", w.DWORD, hwnd, ct.POINTER(w.DWORD))
 client = bind(user, "GetClientRect", boolean, hwnd, ct.POINTER(w.RECT))
 to_screen = bind(user, "ClientToScreen", boolean, hwnd, ct.POINTER(w.POINT))
+find_child = bind(user, "FindWindowExW", hwnd, hwnd, hwnd, w.LPCWSTR, w.LPCWSTR)
+window_rect = bind(user, "GetWindowRect", boolean, hwnd, ct.POINTER(w.RECT))
 visible = bind(user, "IsWindowVisible", boolean, hwnd)
 iconic = bind(user, "IsIconic", boolean, hwnd)
 metric = bind(user, "GetSystemMetrics", integer, integer)
@@ -212,6 +214,18 @@ def uipi_status(target_pid=None):
 
 def down(vk):
     return bool(key_state(vk) & 0x8000)
+
+
+def _command_bars():
+    """Physical screen rectangles of DeskPilot input bars, including other instances."""
+    bars = set()
+    previous = None
+    while (previous := find_child(None, previous, "DeskPilotPillClass", None)):
+        if visible(previous):
+            r = w.RECT()
+            require(window_rect(previous, ct.byref(r)), "GetWindowRect(DeskPilot)")
+            bars.add((r.left, r.top, r.right, r.bottom))
+    return bars
 
 
 class Windows:
@@ -412,6 +426,7 @@ class Windows:
             dst = require(new_dc(src))
             dib = require(bitmap(src, ct.byref(info), 0, ct.byref(pixels), None, 0))
             old = require(select(dst, dib))
+            before = _command_bars()
             require(copy(dst, 0, 0, width, height, src, left, top, 0x40CC0020))
             require(flush())
             frame = Image.frombytes("RGB", (width, height),
@@ -419,6 +434,12 @@ class Windows:
                                     "raw", "BGRX")
             if not frame.getbbox():
                 raise Refused("Black capture. Check window visibility.")
+            # Redact only the model copy, never the user's desktop or recordings.
+            for x1, y1, x2, y2 in before | _command_bars():
+                a, b = max(0, x1 - left), max(0, y1 - top)
+                c, d = min(width, x2 - left), min(height, y2 - top)
+                if a < c and b < d:
+                    frame.paste((0, 0, 0), (a, b, c, d))
             return frame
         finally:
             if old:

@@ -145,6 +145,75 @@ class SpeakerDecision:
     threshold: float = 0.40
     voiced_sec: float = 0.0
     reason: str = ""
+    view: str = ""
+    snr_db: float | None = None
+
+
+def _score_speaker_candidate(
+    arr: np.ndarray,
+    owner: np.ndarray,
+    extractor: Any,
+    min_voiced_sec: float,
+    *,
+    high_snr: bool = False,
+) -> tuple[str, float | None, float, str]:
+    from asr import extract_high_snr_voiced, trim_silence
+
+    if high_snr:
+        voiced = extract_high_snr_voiced(arr, min_voiced_sec=min_voiced_sec)
+    else:
+        voiced = trim_silence(arr)
+    voiced_sec = float(voiced.size) / 16000.0
+    raw_sec = float(arr.size) / 16000.0
+    if voiced_sec < min_voiced_sec:
+        # If Silero VAD already segmented a substantial utterance (>=0.55s) with audible signal,
+        # avoid falsely skipping CAM++ just because mic gain was quiet.
+        raw_rms = float(np.sqrt(np.mean(arr * arr) + 1e-12))
+        raw_peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+        if not high_snr and raw_sec >= max(0.55, min_voiced_sec) and (raw_rms >= 0.0003 or raw_peak >= 0.0015):
+            voiced = arr
+            if raw_peak > 1e-6 and raw_peak < 0.15:
+                voiced = np.clip(arr * (0.25 / raw_peak), -1.0, 1.0).astype(np.float32)
+            voiced_sec = raw_sec
+        else:
+            return "uncertain", None, voiced_sec, "speaker_uncertain"
+
+    # Normalize quiet speech to match enrollment RMS so soft speaking does not drop CAM++ score.
+    v_rms = float(np.sqrt(np.mean(voiced * voiced) + 1e-12)) if voiced.size else 0.0
+    v_peak = float(np.max(np.abs(voiced))) if voiced.size else 0.0
+    if 0.0005 <= v_rms < 0.06 and v_peak > 1e-6:
+        gain = min(0.08 / v_rms, 0.95 / v_peak, 12.0)
+        if gain > 1.05:
+            voiced = np.clip(voiced * gain, -1.0, 1.0).astype(np.float32)
+
+    try:
+        stream = extractor.create_stream()
+        stream.accept_waveform(16000, voiced)
+        stream.input_finished()
+        if not extractor.is_ready(stream):
+            return "unavailable", None, voiced_sec, "speaker_extract_not_ready"
+        emb = np.asarray(extractor.compute(stream), dtype=np.float32).reshape(-1)
+        emb_norm = float(np.linalg.norm(emb))
+        if emb.size == 0 or not np.isfinite(emb_norm) or emb_norm < 1e-6:
+            return "unavailable", None, voiced_sec, "speaker_extract_invalid"
+        if emb.shape != owner.shape:
+            return "unavailable", None, voiced_sec, "speaker_dim_mismatch"
+        score = float(np.dot(emb / emb_norm, owner))
+    except Exception:
+        return "unavailable", None, voiced_sec, "speaker_extract_error"
+
+    if not np.isfinite(score):
+        return "unavailable", None, voiced_sec, "speaker_score_nan"
+    return "scored", score, voiced_sec, "ok"
+
+
+def _effective_threshold(base_thresh: float, voiced_sec: float) -> float:
+    """Apply bounded short-utterance relaxation for CAM++ variance (<1.2s) while preserving owner lock."""
+    if voiced_sec < 0.85:
+        return max(0.30, base_thresh - 0.06)
+    if voiced_sec < 1.20:
+        return max(0.32, base_thresh - 0.04)
+    return base_thresh
 
 
 def verify_speaker(
@@ -154,11 +223,16 @@ def verify_speaker(
     extractor: Any = None,
     owner_emb: np.ndarray | None = None,
     threshold: float | None = None,
+    raw_audio16: np.ndarray | None = None,
+    offline_denoiser: Any = None,
 ) -> SpeakerDecision:
     """Strictly verify 16 kHz utterance against owner voiceprint.
 
     Never fakes a pass on short speech, missing model/embedding, dimension mismatch,
     or extraction errors when `policy.mode == "preserve_owner_lock"`.
+    When the primary denoised view scores below threshold (e.g. under ambient noise),
+    evaluates noise-trimmed and raw/offline-denoised views of the same utterance before
+    blocking, and routes noisy borderline scores to `review` instead of discarding.
     """
     eff_thresh = float(policy.default_threshold if threshold is None else threshold)
     if policy.mode == "disabled":
@@ -179,100 +253,180 @@ def verify_speaker(
     if arr.size == 0 or not bool(np.all(np.isfinite(arr))):
         return SpeakerDecision(status="uncertain", threshold=eff_thresh, voiced_sec=0.0, reason="speaker_audio_invalid")
 
-    from asr import trim_silence
+    raw_arr: np.ndarray | None = None
+    if raw_audio16 is not None:
+        cand_raw = np.asarray(raw_audio16, dtype=np.float32).reshape(-1)
+        if cand_raw.size > 0 and bool(np.all(np.isfinite(cand_raw))):
+            raw_arr = cand_raw
 
-    voiced = trim_silence(arr)
-    voiced_sec = float(voiced.size) / 16000.0
-    raw_sec = float(arr.size) / 16000.0
-    if voiced_sec < float(policy.min_voiced_sec):
-        # If Silero VAD already segmented a substantial utterance (>=0.55s) with audible signal,
-        # avoid falsely skipping CAM++ just because mic gain was quiet.
-        raw_rms = float(np.sqrt(np.mean(arr * arr) + 1e-12))
-        raw_peak = float(np.max(np.abs(arr))) if arr.size else 0.0
-        if raw_sec >= max(0.55, float(policy.min_voiced_sec)) and (raw_rms >= 0.0003 or raw_peak >= 0.0015):
-            voiced = arr
-            if raw_peak > 1e-6 and raw_peak < 0.15:
-                voiced = np.clip(arr * (0.25 / raw_peak), -1.0, 1.0).astype(np.float32)
-            voiced_sec = raw_sec
-        else:
-            return SpeakerDecision(
-                status="uncertain",
-                score=None,
-                threshold=eff_thresh,
-                voiced_sec=round(voiced_sec, 3),
-                reason="speaker_uncertain",
-            )
+    from asr import estimate_speech_snr_db
 
-    # Normalize quiet speech to match enrollment RMS so soft speaking does not drop CAM++ score.
-    v_rms = float(np.sqrt(np.mean(voiced * voiced) + 1e-12)) if voiced.size else 0.0
-    v_peak = float(np.max(np.abs(voiced))) if voiced.size else 0.0
-    if 0.0005 <= v_rms < 0.06 and v_peak > 1e-6:
-        gain = min(0.08 / v_rms, 0.95 / v_peak, 12.0)
-        if gain > 1.05:
-            voiced = np.clip(voiced * gain, -1.0, 1.0).astype(np.float32)
+    snr_db = estimate_speech_snr_db(raw_arr if raw_arr is not None else arr)
+    snr_rounded = round(snr_db, 1) if snr_db is not None else None
+    min_v = float(policy.min_voiced_sec)
 
-    try:
-        stream = extractor.create_stream()
-        stream.accept_waveform(16000, voiced)
-        stream.input_finished()
-        if not extractor.is_ready(stream):
-            return SpeakerDecision(
-                status="unavailable",
-                score=None,
-                threshold=eff_thresh,
-                voiced_sec=round(voiced_sec, 3),
-                reason="speaker_extract_not_ready",
-            )
-        emb = np.asarray(extractor.compute(stream), dtype=np.float32).reshape(-1)
-        emb_norm = float(np.linalg.norm(emb))
-        if emb.size == 0 or not np.isfinite(emb_norm) or emb_norm < 1e-6:
-            return SpeakerDecision(
-                status="unavailable",
-                score=None,
-                threshold=eff_thresh,
-                voiced_sec=round(voiced_sec, 3),
-                reason="speaker_extract_invalid",
-            )
-        if emb.shape != owner.shape:
-            return SpeakerDecision(
-                status="unavailable",
-                score=None,
-                threshold=eff_thresh,
-                voiced_sec=round(voiced_sec, 3),
-                reason="speaker_dim_mismatch",
-            )
-        score = float(np.dot(emb / emb_norm, owner))
-    except Exception:
+    primary_view = "den" if raw_arr is not None else "primary"
+    st, score, voiced_sec, reason = _score_speaker_candidate(arr, owner, extractor, min_v, high_snr=False)
+    prim_thresh = _effective_threshold(eff_thresh, voiced_sec)
+    if st == "scored" and score is not None and (score + 1e-4) >= prim_thresh:
         return SpeakerDecision(
-            status="unavailable",
-            score=None,
-            threshold=eff_thresh,
-            voiced_sec=round(voiced_sec, 3),
-            reason="speaker_extract_error",
-        )
-
-    if not np.isfinite(score):
-        return SpeakerDecision(
-            status="unavailable",
-            score=None,
-            threshold=eff_thresh,
-            voiced_sec=round(voiced_sec, 3),
-            reason="speaker_score_nan",
-        )
-    if score < eff_thresh:
-        return SpeakerDecision(
-            status="fail",
+            status="pass",
             score=round(score, 4),
+            threshold=round(prim_thresh, 4),
+            voiced_sec=round(voiced_sec, 3),
+            reason="speaker_pass",
+            view=primary_view,
+            snr_db=snr_rounded,
+        )
+    if st == "unavailable":
+        return SpeakerDecision(
+            status="unavailable",
+            score=None,
             threshold=eff_thresh,
             voiced_sec=round(voiced_sec, 3),
-            reason="speaker_mismatch",
+            reason=reason,
+            view=primary_view,
+            snr_db=snr_rounded,
         )
+
+    best_score: float | None = score if st == "scored" else None
+    best_voiced = voiced_sec
+    best_view = primary_view
+
+    def _consider(view_name: str, cand_audio: np.ndarray, *, high_snr: bool) -> bool:
+        nonlocal best_score, best_voiced, best_view
+        cst, cscore, cvoiced, _ = _score_speaker_candidate(cand_audio, owner, extractor, min_v, high_snr=high_snr)
+        if cst == "scored" and cscore is not None:
+            if best_score is None or cscore > best_score:
+                best_score = cscore
+                best_voiced = cvoiced
+                best_view = view_name
+            cand_thresh = _effective_threshold(eff_thresh, cvoiced)
+            return (cscore + 1e-4) >= cand_thresh
+        return False
+
+    def _best_windows(sig: np.ndarray, win_s: float = 1.0, step_s: float = 0.5, top_k: int = 3) -> list[np.ndarray]:
+        win = int(16000 * win_s)
+        step = max(1, int(16000 * step_s))
+        if sig.size < int(win * 1.25):
+            return []
+        cands: list[tuple[float, int]] = []
+        pos = 0
+        while pos + win <= sig.size:
+            seg = sig[pos : pos + win]
+            rms = float(np.sqrt(np.mean(seg * seg) + 1e-12))
+            cands.append((rms, pos))
+            pos += step
+        if sig.size - win > (cands[-1][1] if cands else -1):
+            seg = sig[sig.size - win :]
+            rms = float(np.sqrt(np.mean(seg * seg) + 1e-12))
+            cands.append((rms, sig.size - win))
+        cands.sort(key=lambda item: item[0], reverse=True)
+        return [sig[p : p + win] for _, p in cands[:top_k]]
+
+    # Fallback 1: high-SNR speech-only frames from primary view (strips ambient noise pauses)
+    if arr.size >= int(16000 * 0.6):
+        if _consider(f"{primary_view}_hsnr", arr, high_snr=True):
+            return SpeakerDecision(
+                status="pass",
+                score=round(best_score or 0.0, 4),
+                threshold=eff_thresh,
+                voiced_sec=round(best_voiced, 3),
+                reason="speaker_pass",
+                view=best_view,
+                snr_db=snr_rounded,
+            )
+
+    # Fallback 2: loudest 1.0s sub-windows of primary view (isolates clean owner speech amidst non-stationary noise/music)
+    for w_idx, w_seg in enumerate(_best_windows(arr, win_s=1.0, step_s=0.5, top_k=3)):
+        if _consider(f"{primary_view}_win{w_idx}", w_seg, high_snr=False):
+            return SpeakerDecision(
+                status="pass",
+                score=round(best_score or 0.0, 4),
+                threshold=eff_thresh,
+                voiced_sec=round(best_voiced, 3),
+                reason="speaker_pass",
+                view=best_view,
+                snr_db=snr_rounded,
+            )
+
+    # Fallback 3: raw high-SNR speech frames (rescues cases where streaming GTCRN distorted formants)
+    if raw_arr is not None and raw_arr.size >= int(16000 * min_v):
+        if _consider("raw_hsnr", raw_arr, high_snr=True):
+            return SpeakerDecision(
+                status="pass",
+                score=round(best_score or 0.0, 4),
+                threshold=eff_thresh,
+                voiced_sec=round(best_voiced, 3),
+                reason="speaker_pass",
+                view=best_view,
+                snr_db=snr_rounded,
+            )
+        for w_idx, w_seg in enumerate(_best_windows(raw_arr, win_s=1.0, step_s=0.5, top_k=2)):
+            if _consider(f"raw_win{w_idx}", w_seg, high_snr=False):
+                return SpeakerDecision(
+                    status="pass",
+                    score=round(best_score or 0.0, 4),
+                    threshold=eff_thresh,
+                    voiced_sec=round(best_voiced, 3),
+                    reason="speaker_pass",
+                    view=best_view,
+                    snr_db=snr_rounded,
+                )
+
+    # Fallback 4: whole-utterance offline GTCRN (matches enroll_voice.py pipeline, capped to 4s for latency)
+    if offline_denoiser is not None and raw_arr is not None and raw_arr.size >= int(16000 * min_v):
+        try:
+            off_in = raw_arr[-int(16000 * 4.0) :] if raw_arr.size > int(16000 * 4.0) else raw_arr
+            off_res = offline_denoiser(off_in, 16000)
+            off_audio = np.asarray(off_res.samples, dtype=np.float32).reshape(-1)
+            if off_audio.size >= int(16000 * min_v) and bool(np.all(np.isfinite(off_audio))):
+                if _consider("off_gtcrn", off_audio, high_snr=True):
+                    return SpeakerDecision(
+                        status="pass",
+                        score=round(best_score or 0.0, 4),
+                        threshold=eff_thresh,
+                        voiced_sec=round(best_voiced, 3),
+                        reason="speaker_pass",
+                        view=best_view,
+                        snr_db=snr_rounded,
+                    )
+        except Exception:
+            pass
+
+    if best_score is None:
+        return SpeakerDecision(
+            status="uncertain",
+            score=None,
+            threshold=eff_thresh,
+            voiced_sec=round(best_voiced, 3),
+            reason="speaker_uncertain",
+            view=best_view,
+            snr_db=snr_rounded,
+        )
+
+    # Route borderline scores just below threshold to review (fills HUD box for 1-key confirmation)
+    # instead of hard-blocking and discarding speech (non-stationary music/TV can inflate frame SNR).
+    borderline_floor = max(0.19, eff_thresh - 0.06)
+    if best_score >= borderline_floor:
+        return SpeakerDecision(
+            status="uncertain",
+            score=round(best_score, 4),
+            threshold=eff_thresh,
+            voiced_sec=round(best_voiced, 3),
+            reason="speaker_noisy_borderline",
+            view=best_view,
+            snr_db=snr_rounded,
+        )
+
     return SpeakerDecision(
-        status="pass",
-        score=round(score, 4),
+        status="fail",
+        score=round(best_score, 4),
         threshold=eff_thresh,
-        voiced_sec=round(voiced_sec, 3),
-        reason="speaker_pass",
+        voiced_sec=round(best_voiced, 3),
+        reason="speaker_mismatch",
+        view=best_view,
+        snr_db=snr_rounded,
     )
 
 

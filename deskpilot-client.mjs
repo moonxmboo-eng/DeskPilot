@@ -38,6 +38,13 @@ function compactMeta(meta) {
     height: meta.height,
     os_context: meta.os_context,
   };
+  if (meta.mode) out.mode = meta.mode;
+  if (meta.roi_center_norm) out.roi_center_norm = meta.roi_center_norm;
+  if (meta.roi_bounds_norm) out.roi_bounds_norm = meta.roi_bounds_norm;
+  if (meta.frames !== undefined) out.frames = meta.frames;
+  if (meta.duration_ms !== undefined) out.duration_ms = meta.duration_ms;
+  if (meta.layout) out.layout = meta.layout;
+  if (meta.timestamps_ms) out.timestamps_ms = meta.timestamps_ms;
   if (meta.user_instructions && meta.user_instructions.length) {
     out.user_instructions = meta.user_instructions;
   }
@@ -46,8 +53,49 @@ function compactMeta(meta) {
 
 export const dp = {
   async screen(opts = {}) {
-    const res = await getRepl().rpc("deskpilot", { method: "screen", params: {} });
+    const params = opts && opts.compact ? { compact: true } : {};
+    const res = await getRepl().rpc("deskpilot", { method: "screen", params });
     await maybeEmit(res, opts.image !== false);
+    return compactMeta(res.meta);
+  },
+
+  async roi(x, y, opts = {}) {
+    let params = {};
+    let options = opts || {};
+    if (x && typeof x === "object") {
+      options = x;
+      if (typeof options.x === "number") params.x = options.x;
+      if (typeof options.y === "number") params.y = options.y;
+    } else {
+      if (typeof x === "number") params.x = x;
+      if (typeof y === "number") params.y = y;
+    }
+    if (typeof options.width === "number") params.width = options.width;
+    if (typeof options.height === "number") params.height = options.height;
+    if (typeof options.quality === "number") params.quality = options.quality;
+    if (options.overview === true) params.overview = true;
+
+    const res = await getRepl().rpc("deskpilot", { method: "roi", params });
+    const showImage = options.image !== false;
+    if (showImage && res && typeof res.overview_png_b64 === "string" && res.overview_png_b64.length > 0) {
+      const repl = getRepl();
+      if (typeof repl.emitImage === "function") {
+        await repl.emitImage(b64ToBytes(res.overview_png_b64));
+      }
+    }
+    await maybeEmit(res, showImage);
+    return compactMeta(res.meta);
+  },
+
+  async burst(opts = {}) {
+    const options = opts || {};
+    const params = {
+      frames: typeof options.frames === "number" ? options.frames : 4,
+      duration_ms: typeof options.duration_ms === "number" ? options.duration_ms : 500,
+    };
+    if (typeof options.quality === "number") params.quality = options.quality;
+    const res = await getRepl().rpc("deskpilot", { method: "burst", params });
+    await maybeEmit(res, options.image !== false);
     return compactMeta(res.meta);
   },
 
@@ -99,6 +147,18 @@ export const dp = {
   },
   async stop() {
     return await getRepl().rpc("deskpilot", { method: "stop", params: {} });
+  },
+  async memList() {
+    return await getRepl().rpc("deskpilot", { method: "mem_list", params: {} });
+  },
+  async memRead(key) {
+    return await getRepl().rpc("deskpilot", { method: "mem_read", params: { key } });
+  },
+  async memSave(key, content, opts = {}) {
+    const params = { key, content };
+    if (opts && opts.mode) params.mode = opts.mode;
+    if (opts && opts.append === true) params.append = true;
+    return await getRepl().rpc("deskpilot", { method: "mem_save", params });
   },
 };
 

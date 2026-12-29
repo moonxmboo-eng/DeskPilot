@@ -27,7 +27,11 @@ if str(HERE) not in sys.path:
 
 PROTOCOL_VERSION = 2
 MAX_PROTO_LINE_BYTES = 64 * 1024
-ALLOWED_PROFILES = frozenset({"qwen-0.6b", "qwen-1.7b"})
+ALLOWED_PROFILES = frozenset({"sensevoice", "qwen-0.6b", "qwen-1.7b"})
+PACE_PRESETS: dict[str, tuple[int, int, int]] = {
+    "fast": (288, 320, 64),
+    "relaxed": (620, 384, 128),
+}
 VOICE_LOG = HERE / ".voice.log"
 
 
@@ -111,13 +115,32 @@ class PersistentVoiceWorker:
 
         # Loaded engine objects (retained across mute/unmute)
         self._xasr_engine = None
+        self._sensevoice = None
+        self._sensevoice_lock = threading.Lock()
+        self._partial_busy = threading.Event()
+        self._last_sv_partial_ts = 0.0
+        self._last_level_ts = 0.0
+        self._pace = "fast"
+        self._spec_lock = threading.Lock()
+        self._spec_busy = threading.Event()
+        self._spec_utt_id = 0
+        self._spec_session = 0
+        self._spec_audio_len = 0
+        self._spec_text = ""
+        self._spec_infer_ms = 0.0
+        self._spec_attempts = 0
+        self._spec_invalidated = True
         self._decoder = None
         self._frontend = None
         self._denoiser = None
+        self._offline_denoiser = None
         self._speaker_extractor = None
         self._owner_emb = None
         self._vp_thresh = 0.40
         self._qwen = None
+        self._cloud_cfg = None
+        self._cloud_client = None
+        self._load_monitor = None
 
     # ------------------------------------------------------------------
     # Engine lifecycle (CPU + GPU)
@@ -128,7 +151,9 @@ class PersistentVoiceWorker:
             return
         from asr import (
             Decoder,
+            _find_denoiser,
             build_online_denoiser,
+            build_sensevoice_recognizer,
             build_speaker_extractor,
             engine,
             load_owner_voiceprint,
@@ -144,10 +169,18 @@ class PersistentVoiceWorker:
             asr_mod.VOICEPRINT_FILE = asr_mod.MODELS_DIR / "owner_voiceprint.npy"
             asr_mod.THRESHOLD_FILE = asr_mod.MODELS_DIR / "voiceprint_threshold.txt"
             self._xasr_engine = engine()
+        if self._sensevoice is None:
+            try:
+                self._sensevoice = build_sensevoice_recognizer(self.resource_root / "models", num_threads=4)
+            except Exception as exc:
+                _vlog(f"SENSEVOICE_LOAD_SKIP err={exc}")
+                self._sensevoice = None
         if self._decoder is None:
             self._decoder = Decoder(self._xasr_engine, lead_silence_ms=320)
         if self._denoiser is None:
             self._denoiser = build_online_denoiser()
+        if self._offline_denoiser is None:
+            self._offline_denoiser = _find_denoiser()
         if self._speaker_extractor is None:
             self._speaker_extractor = build_speaker_extractor()
             self._owner_emb, self._vp_thresh = load_owner_voiceprint()
@@ -167,6 +200,24 @@ class PersistentVoiceWorker:
     def _load_qwen(self, profile: str, device: str) -> dict[str, Any]:
         if profile not in ALLOWED_PROFILES:
             raise ValueError(f"unsupported profile: {profile!r}")
+        if profile == "sensevoice":
+            if self._qwen is not None:
+                self._qwen.shutdown()
+                self._qwen = None
+            t0 = time.perf_counter()
+            if not self.stub and self._sensevoice is None:
+                from asr import build_sensevoice_recognizer
+                self._sensevoice = build_sensevoice_recognizer(self.resource_root / "models", num_threads=4)
+                if self._sensevoice is None:
+                    raise FileNotFoundError("SenseVoice int8 model missing under models/")
+            self._load_count += 1
+            return {
+                "profile": "sensevoice",
+                "device": "cpu",
+                "dtype": "int8",
+                "load_count": self._load_count,
+                "load_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            }
         if self.stub:
             self._load_count += 1
             return {
@@ -198,19 +249,32 @@ class PersistentVoiceWorker:
 
     def _unload_all(self) -> None:
         self._close_mic(session=self._session, emit_state=False)
+        if self._load_monitor is not None:
+            self._load_monitor.stop()
+            self._load_monitor = None
+        self._cloud_client = None
         if self._qwen is not None:
             self._qwen.shutdown()
             self._qwen = None
         self._decoder = None
         self._frontend = None
         self._xasr_engine = None
+        self._sensevoice = None
         self._denoiser = None
+        self._offline_denoiser = None
         self._speaker_extractor = None
         self._model_state = "unloaded"
 
     # ------------------------------------------------------------------
     # Microphone lifecycle (decoupled from model residency)
     # ------------------------------------------------------------------
+
+    def _invalidate_speculative(self) -> None:
+        with self._spec_lock:
+            self._spec_invalidated = True
+            self._spec_text = ""
+            self._spec_audio_len = 0
+            self._spec_infer_ms = 0.0
 
     def _reset_stream_state(self) -> None:
         if self._decoder is not None:
@@ -221,6 +285,14 @@ class PersistentVoiceWorker:
         self._active_utt_seq = 0
         self._active_utt_preview = ""
         self._stopped_utts.clear()
+        with self._spec_lock:
+            self._spec_utt_id = 0
+            self._spec_session = 0
+            self._spec_audio_len = 0
+            self._spec_text = ""
+            self._spec_infer_ms = 0.0
+            self._spec_attempts = 0
+            self._spec_invalidated = True
 
     def _get_live_session(self) -> int:
         with self._state_lock:
@@ -439,6 +511,10 @@ class PersistentVoiceWorker:
                     break
                 if block_session == 0 or block_session != self._get_live_session():
                     continue
+                # Drop stale audio blocks older than 500 ms so CPU spikes never build unbounded lag.
+                if (time.perf_counter() * 1000.0) - capture_qpc_ms > 500.0:
+                    self._queue_drops += 1
+                    continue
 
                 self._mic_callbacks += 1
                 qsize = q.qsize()
@@ -483,6 +559,7 @@ class PersistentVoiceWorker:
                     block_session=block_session,
                     stop_event=stop_event,
                     capture_qpc_ms=capture_qpc_ms,
+                    qsize=qsize,
                 )
         except Exception as exc:
             cur_sess = self._get_live_session() or open_session
@@ -545,6 +622,7 @@ class PersistentVoiceWorker:
         block_session: int | None = None,
         stop_event: threading.Event | None = None,
         capture_qpc_ms: float = 0.0,
+        qsize: int = 0,
     ) -> None:
         if self._frontend is None or self._decoder is None:
             return
@@ -557,6 +635,19 @@ class PersistentVoiceWorker:
         emits: list[dict[str, Any]] = []
         qwen_cancel_sess: int | None = None
         finalize_jobs: list[tuple[int, int, int, Any, str, threading.Event, float, float, float]] = []
+        spec_job = None
+
+        # Emit 10 Hz real RMS audio level for UI waveform animation.
+        now_lvl = time.perf_counter()
+        if now_lvl - self._last_level_ts >= 0.10:
+            self._last_level_ts = now_lvl
+            rms = float(np.sqrt(np.mean(np.square(block.astype(np.float32, copy=False))))) if block.size else 0.0
+            emits.append({
+                "kind": "level",
+                "generation": generation,
+                "session": block_session,
+                "level": round(min(1.0, rms * 8.0), 3),
+            })
 
         # Hold _engine_lock across push + event classification so reset_session cannot retag
         # pre-reset audio or utterances with a newer session number.
@@ -575,6 +666,7 @@ class PersistentVoiceWorker:
                     self._active_utt_id = 0
                     self._active_utt_seq = 0
                     self._active_utt_preview = ""
+                    self._invalidate_speculative()
                     emits.append({
                         "kind": "cancelled",
                         "generation": generation,
@@ -582,6 +674,70 @@ class PersistentVoiceWorker:
                         "utt": 0,
                         "seq": 1,
                         "reason": ev.reason or "audio_gap",
+                    })
+                    continue
+
+                if ev.kind == "speech_start":
+                    if self._active_utt_id == 0:
+                        self._utt_counter += 1
+                        self._active_utt_id = self._utt_counter
+                        self._active_utt_seq = 0
+                        self._active_utt_preview = ""
+                    self._last_sv_partial_ts = 0.0
+                    self._invalidate_speculative()
+                    with self._spec_lock:
+                        self._spec_utt_id = self._active_utt_id
+                        self._spec_session = block_session
+                        self._spec_attempts = 0
+                    emits.append({
+                        "kind": "speech_start",
+                        "generation": generation,
+                        "session": block_session,
+                        "utt": self._active_utt_id,
+                    })
+                    continue
+
+                if ev.kind == "settling":
+                    emits.append({
+                        "kind": "settling",
+                        "generation": generation,
+                        "session": block_session,
+                        "utt": self._active_utt_id,
+                        "remaining_ms": int(getattr(ev, "remaining_ms", 0) or 0),
+                    })
+                    # Trigger non-blocking speculative SenseVoice tail decode during VAD pause.
+                    sv_ready = self._sensevoice is not None and (self._profile == "sensevoice" or self._qwen is None or not self._qwen.is_alive)
+                    if (
+                        sv_ready
+                        and qsize < 2
+                        and spec_job is None
+                        and not self._spec_busy.is_set()
+                        and self._active_utt_id > 0
+                        and (block_session, self._active_utt_id) not in self._stopped_utts
+                    ):
+                        with self._spec_lock:
+                            if self._spec_utt_id != self._active_utt_id or self._spec_session != block_session:
+                                self._spec_utt_id = self._active_utt_id
+                                self._spec_session = block_session
+                                self._spec_attempts = 0
+                            can_spec = self._spec_attempts < 2
+                        if can_spec:
+                            slice_audio = self._frontend.active_speech_audio(max_s=15.0)
+                            if slice_audio is not None and slice_audio.size >= 4000:
+                                with self._spec_lock:
+                                    self._spec_attempts += 1
+                                    self._spec_invalidated = False
+                                self._spec_busy.set()
+                                spec_job = (generation, block_session, self._active_utt_id, slice_audio, ev_stop)
+                    continue
+
+                if ev.kind == "continued":
+                    self._invalidate_speculative()
+                    emits.append({
+                        "kind": "continued",
+                        "generation": generation,
+                        "session": block_session,
+                        "utt": self._active_utt_id,
                     })
                     continue
 
@@ -615,18 +771,22 @@ class PersistentVoiceWorker:
                                     "text": txt,
                                 })
                         elif item.get("final"):
-                            self._active_utt_preview = txt
+                            if self._sensevoice is None:
+                                self._active_utt_preview = txt
                         else:
-                            self._active_utt_preview = txt
-                            self._active_utt_seq += 1
-                            emits.append({
-                                "kind": "partial",
-                                "generation": generation,
-                                "session": block_session,
-                                "utt": utt_id,
-                                "seq": self._active_utt_seq,
-                                "text": txt,
-                            })
+                            # When SenseVoice is available, use clean periodic SenseVoice partials
+                            # instead of noisy int8 X-ASR streaming homophones.
+                            if self._sensevoice is None:
+                                self._active_utt_preview = txt
+                                self._active_utt_seq += 1
+                                emits.append({
+                                    "kind": "partial",
+                                    "generation": generation,
+                                    "session": block_session,
+                                    "utt": utt_id,
+                                    "seq": self._active_utt_seq,
+                                    "text": txt,
+                                })
 
                 elif ev.kind == "utterance":
                     if ev_stop.is_set() or block_session != self._get_live_session():
@@ -643,12 +803,50 @@ class PersistentVoiceWorker:
                     self._active_utt_preview = ""
                     finalize_jobs.append((generation, block_session, utt_id, ev, preview_text, ev_stop, vad_ms, capture_qpc_ms, endpoint_qpc_ms))
 
+            # Schedule non-blocking periodic SenseVoice partial (~220 ms) while user is speaking.
+            sv_partial_job = None
+            if (
+                self._sensevoice is not None
+                and self._frontend is not None
+                and self._frontend.in_speech
+                and not finalize_jobs
+                and not self._partial_busy.is_set()
+            ):
+                now_ts = time.perf_counter()
+                if now_ts - self._last_sv_partial_ts >= 0.22:
+                    slice_audio = self._frontend.active_speech_audio(max_s=8.0)
+                    if slice_audio is not None and slice_audio.size >= 4000:
+                        if self._active_utt_id == 0:
+                            self._utt_counter += 1
+                            self._active_utt_id = self._utt_counter
+                            self._active_utt_seq = 0
+                            self._active_utt_preview = ""
+                        utt_id_p = self._active_utt_id
+                        if (block_session, utt_id_p) not in self._stopped_utts:
+                            self._last_sv_partial_ts = now_ts
+                            self._partial_busy.set()
+                            sv_partial_job = (generation, block_session, utt_id_p, slice_audio, ev_stop)
+
         if qwen_cancel_sess is not None and self._qwen is not None:
             self._qwen.cancel(generation=generation, session=qwen_cancel_sess)
         for msg in emits:
             if msg.get("kind") == "partial" and (ev_stop.is_set() or block_session != self._get_live_session()):
                 continue
             self.emitter.emit(msg)
+        if spec_job is not None:
+            threading.Thread(
+                target=self._run_sensevoice_speculative,
+                args=spec_job,
+                daemon=True,
+            ).start()
+        if sv_partial_job is not None and spec_job is None:
+            threading.Thread(
+                target=self._run_sensevoice_partial,
+                args=sv_partial_job,
+                daemon=True,
+            ).start()
+        elif sv_partial_job is not None:
+            self._partial_busy.clear()
         for job in finalize_jobs:
             gen_j, sess_j, utt_j, ev_j, prev_j, stop_j, vad_ms_j, cap_qpc_j, ep_qpc_j = job
             threading.Thread(
@@ -656,6 +854,102 @@ class PersistentVoiceWorker:
                 args=(gen_j, sess_j, utt_j, ev_j, prev_j, stop_j, vad_ms_j, cap_qpc_j, ep_qpc_j),
                 daemon=True,
             ).start()
+
+    def _run_sensevoice_partial(
+        self,
+        generation: int,
+        session: int,
+        utt_id: int,
+        audio_16k: np.ndarray,
+        stop_event: threading.Event,
+    ) -> None:
+        try:
+            sv = self._sensevoice
+            if sv is None or stop_event.is_set() or session != self._get_live_session() or generation != self._generation:
+                return
+            from asr import transcribe_sensevoice
+            from voice_policy import is_stop_word
+
+            with self._sensevoice_lock:
+                txt = transcribe_sensevoice(sv, audio_16k)
+            if not txt or stop_event.is_set() or session != self._get_live_session() or generation != self._generation:
+                return
+            with self._engine_lock:
+                if self._active_utt_id != utt_id or (session, utt_id) in self._stopped_utts:
+                    return
+                if is_stop_word(txt):
+                    self._stopped_utts.add((session, utt_id))
+                    self._active_utt_seq += 1
+                    seq = self._active_utt_seq
+                    self.emitter.emit({
+                        "kind": "stop",
+                        "generation": generation,
+                        "session": session,
+                        "utt": utt_id,
+                        "seq": seq,
+                        "text": txt,
+                    })
+                    return
+                if txt == self._active_utt_preview:
+                    return
+                self._active_utt_preview = txt
+                self._active_utt_seq += 1
+                seq = self._active_utt_seq
+            self.emitter.emit({
+                "kind": "partial",
+                "generation": generation,
+                "session": session,
+                "utt": utt_id,
+                "seq": seq,
+                "text": txt,
+            })
+        except Exception:
+            pass
+        finally:
+            self._partial_busy.clear()
+
+    def _run_sensevoice_speculative(
+        self,
+        generation: int,
+        session: int,
+        utt_id: int,
+        audio_16k: np.ndarray,
+        stop_event: threading.Event,
+    ) -> None:
+        try:
+            sv = self._sensevoice
+            if sv is None or stop_event.is_set() or session != self._get_live_session() or generation != self._generation:
+                return
+            from asr import transcribe_sensevoice
+            t0 = time.perf_counter()
+            with self._sensevoice_lock:
+                txt = transcribe_sensevoice(sv, audio_16k)
+                inf_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                if txt and not stop_event.is_set() and session == self._get_live_session() and generation == self._generation:
+                    with self._spec_lock:
+                        if not self._spec_invalidated and self._spec_utt_id == utt_id and self._spec_session == session:
+                            self._spec_audio_len = int(audio_16k.size)
+                            self._spec_text = txt
+                            self._spec_infer_ms = inf_ms
+            if not txt or stop_event.is_set() or session != self._get_live_session() or generation != self._generation:
+                return
+            with self._engine_lock:
+                if self._active_utt_id == utt_id and (session, utt_id) not in self._stopped_utts and txt != self._active_utt_preview:
+                    self._active_utt_preview = txt
+                    self._active_utt_seq += 1
+                    seq = self._active_utt_seq
+                    self.emitter.emit({
+                        "kind": "partial",
+                        "generation": generation,
+                        "session": session,
+                        "utt": utt_id,
+                        "seq": seq,
+                        "text": txt,
+                    })
+        except Exception:
+            pass
+        finally:
+            self._spec_busy.clear()
 
     def _finalize_utterance(
         self,
@@ -668,48 +962,192 @@ class PersistentVoiceWorker:
         vad_ms: float = 0.0,
         capture_qpc_ms: float = 0.0,
         endpoint_qpc_ms: float = 0.0,
+        allow_closed_session: bool = False,
     ) -> None:
         from voice_policy import SpeakerPolicy, decide, verify_speaker
 
         ev_stop = stop_event if stop_event is not None else self._mic_stop_event
-        if ev_stop.is_set() or session != self._get_live_session() or generation != self._generation:
+
+        def _is_stale() -> bool:
+            if ev_stop.is_set() or generation != self._generation:
+                return True
+            if allow_closed_session:
+                with self._state_lock:
+                    return self._session > session
+            return session != self._get_live_session()
+
+        if _is_stale():
             return
         t0 = time.perf_counter()
-        t_spk0 = time.perf_counter()
         spk_policy = SpeakerPolicy(mode=self._speaker_policy_mode, default_threshold=self._vp_thresh)
-        spk_audio = (
-            ev.speaker_samples
-            if ev.speaker_samples.size >= int(16000 * 0.32)
-            else ev.samples
-        )
-        spk = verify_speaker(
-            spk_audio,
-            spk_policy,
-            extractor=self._speaker_extractor,
-            owner_emb=self._owner_emb,
-            threshold=self._vp_thresh,
-        )
-        speaker_ms = round((time.perf_counter() - t_spk0) * 1000.0, 2)
+        has_spk_view = ev.speaker_samples.size >= int(16000 * 0.32)
+        spk_audio = ev.speaker_samples if has_spk_view else ev.samples
 
-        # Transcribe via isolated Qwen GPU worker when healthy; never auto-submit preview if GPU unavailable.
+        # Route between local Qwen GPU ASR and cloud ASR BEFORE running CPU speaker verification
+        # so that CPU voiceprint verification and GPU Qwen inference execute in parallel.
         queue_ms = 0.0
         infer_ms = 0.0
         ipc_ms = 0.0
         qwen = self._qwen
-        if qwen is not None and qwen.is_alive:
+        cloud_cfg = self._cloud_cfg
+        cloud_client = self._cloud_client
+        load_mon = self._load_monitor
+        use_cloud = False
+        cloud_reason = ""
+        if cloud_cfg is not None and cloud_client is not None and load_mon is not None:
+            use_cloud, cloud_reason = load_mon.should_use_cloud(cloud_cfg)
+        if not use_cloud and (qwen is None or not qwen.is_alive) and cloud_client is not None and cloud_cfg is not None and cloud_cfg.enabled and cloud_cfg.api_key:
+            use_cloud = True
+            cloud_reason = "local_unavailable"
+
+        # Overlap CPU speaker verification with GPU/network ASR inference to hide 15-210 ms of spk_ms.
+        spk_box: list[Any] = [None]
+        spk_ms_box: list[float] = [0.0]
+
+        def _run_speaker_verify() -> None:
+            ts0 = time.perf_counter()
+            spk_box[0] = verify_speaker(
+                spk_audio,
+                spk_policy,
+                extractor=self._speaker_extractor,
+                owner_emb=self._owner_emb,
+                threshold=self._vp_thresh,
+                raw_audio16=ev.samples if has_spk_view else None,
+                offline_denoiser=self._offline_denoiser,
+            )
+            spk_ms_box[0] = round((time.perf_counter() - ts0) * 1000.0, 2)
+
+        sv = self._sensevoice
+        use_sensevoice = (not use_cloud) and (self._profile == "sensevoice" or ((qwen is None or not qwen.is_alive) and sv is not None))
+
+        spk_thread: threading.Thread | None = None
+        if (use_cloud and cloud_client is not None) or use_sensevoice or (qwen is not None and qwen.is_alive):
+            spk_thread = threading.Thread(target=_run_speaker_verify, daemon=True)
+            spk_thread.start()
+        else:
+            _run_speaker_verify()
+
+        asr_res: dict[str, Any]
+        source = "x-asr-preview"
+
+        if use_cloud and cloud_client is not None:
+            cres = cloud_client.transcribe(ev.samples, timeout_sec=cloud_cfg.timeout_sec if cloud_cfg else 8.0)
+            if _is_stale():
+                return
+            infer_ms = float(getattr(cres, "infer_ms", 0.0) or 0.0)
+            if cres.ok:
+                asr_res = {
+                    "text": cres.text,
+                    "preview_text": preview_text,
+                    "error": "",
+                }
+                source = f"{cres.model}({cloud_reason})"
+            elif cloud_cfg is not None and cloud_cfg.fallback_local and qwen is not None and qwen.is_alive:
+                _vlog(f"CLOUD_FALLBACK err={cres.error_code} msg={cres.message[:120]}")
+                qres = qwen.transcribe((generation, session, utt_id), ev.samples, context="", timeout_sec=8.0)
+                if _is_stale():
+                    return
+                qmeta = getattr(qres, "meta", None) or {}
+                queue_ms = float(qmeta.get("queue_ms", 0.0) or 0.0)
+                infer_ms = float(getattr(qres, "infer_ms", 0.0) or 0.0)
+                ipc_ms = float(qmeta.get("ipc_ms", 0.0) or 0.0)
+                asr_res = {
+                    "text": qres.text if qres.ok else preview_text,
+                    "preview_text": preview_text,
+                    "error": "" if qres.ok else (qres.error_code or "gpu_error"),
+                }
+                source = self._profile if qres.ok else "x-asr-preview"
+            elif cloud_cfg is not None and cloud_cfg.fallback_local and sv is not None:
+                from asr import transcribe_sensevoice
+                t_sv0 = time.perf_counter()
+                with self._sensevoice_lock:
+                    sv_txt = transcribe_sensevoice(sv, ev.samples)
+                infer_ms = round((time.perf_counter() - t_sv0) * 1000.0, 2)
+                asr_res = {"text": sv_txt or preview_text, "preview_text": preview_text, "error": ""}
+                source = "sensevoice"
+            else:
+                _vlog(f"CLOUD_ERR err={cres.error_code} req={cres.request_id} msg={cres.message[:120]}")
+                asr_res = {
+                    "text": preview_text,
+                    "preview_text": preview_text,
+                    "error": cres.error_code or "cloud_error",
+                }
+                source = "x-asr-preview"
+        elif use_sensevoice and sv is not None:
+            from asr import transcribe_sensevoice
+            spec_hit = False
+            sv_txt = ""
+            # If a speculative decode for this utterance is finishing, wait for its lock release so we reuse it.
+            if self._spec_busy.is_set():
+                with self._sensevoice_lock:
+                    pass
+            with self._spec_lock:
+                if (
+                    not self._spec_invalidated
+                    and self._spec_utt_id == utt_id
+                    and self._spec_session == session
+                    and self._spec_text
+                    and self._spec_audio_len >= 4000
+                    and ev.samples.size >= self._spec_audio_len
+                ):
+                    sv_txt = self._spec_text
+                    infer_ms = 0.0
+                    spec_hit = True
+                    self._spec_invalidated = True
+            if not spec_hit:
+                t_sv0 = time.perf_counter()
+                with self._sensevoice_lock:
+                    sv_txt = transcribe_sensevoice(sv, ev.samples)
+                if _is_stale():
+                    return
+                infer_ms = round((time.perf_counter() - t_sv0) * 1000.0, 2)
+            asr_res = {
+                "text": sv_txt or preview_text,
+                "preview_text": preview_text,
+                "error": "",
+            }
+            source = "sensevoice(spec)" if spec_hit else "sensevoice"
+        elif qwen is not None and qwen.is_alive:
             qres = qwen.transcribe((generation, session, utt_id), ev.samples, context="", timeout_sec=8.0)
-            if ev_stop.is_set() or session != self._get_live_session() or generation != self._generation:
+            if _is_stale():
                 return
             qmeta = getattr(qres, "meta", None) or {}
             queue_ms = float(qmeta.get("queue_ms", 0.0) or 0.0)
             infer_ms = float(getattr(qres, "infer_ms", 0.0) or 0.0)
             ipc_ms = float(qmeta.get("ipc_ms", 0.0) or 0.0)
-            asr_res = {
-                "text": qres.text if qres.ok else preview_text,
-                "preview_text": preview_text,
-                "error": "" if qres.ok else (qres.error_code or "gpu_error"),
-            }
-            source = self._profile if qres.ok else "x-asr-preview"
+            if load_mon is not None and cloud_cfg is not None:
+                load_mon.note_local_result(qres.ok, infer_ms, qres.error_code, cloud_cfg.local_slow_ms)
+            if not qres.ok and cloud_client is not None and cloud_cfg is not None and cloud_cfg.enabled and cloud_cfg.api_key:
+                _vlog(f"LOCAL_FAIL_TO_CLOUD err={qres.error_code}")
+                cres = cloud_client.transcribe(ev.samples, timeout_sec=cloud_cfg.timeout_sec)
+                if _is_stale():
+                    return
+                if cres.ok:
+                    infer_ms = float(getattr(cres, "infer_ms", 0.0) or 0.0)
+                    asr_res = {"text": cres.text, "preview_text": preview_text, "error": ""}
+                    source = f"{cres.model}(fallback)"
+                else:
+                    asr_res = {
+                        "text": preview_text,
+                        "preview_text": preview_text,
+                        "error": qres.error_code or "gpu_error",
+                    }
+                    source = "x-asr-preview"
+            elif not qres.ok and sv is not None:
+                from asr import transcribe_sensevoice
+                t_sv0 = time.perf_counter()
+                with self._sensevoice_lock:
+                    sv_txt = transcribe_sensevoice(sv, ev.samples)
+                infer_ms = round((time.perf_counter() - t_sv0) * 1000.0, 2)
+                asr_res = {"text": sv_txt or preview_text, "preview_text": preview_text, "error": ""}
+                source = "sensevoice"
+            else:
+                asr_res = {
+                    "text": qres.text if qres.ok else preview_text,
+                    "preview_text": preview_text,
+                    "error": "" if qres.ok else (qres.error_code or "gpu_error"),
+                }
+                source = self._profile if qres.ok else "x-asr-preview"
         else:
             asr_res = {
                 "text": preview_text,
@@ -717,6 +1155,11 @@ class PersistentVoiceWorker:
                 "error": "gpu_unavailable",
             }
             source = "x-asr-preview"
+
+        if spk_thread is not None:
+            spk_thread.join()
+        spk = spk_box[0]
+        speaker_ms = spk_ms_box[0]
 
         dec = decide(
             {"truncated": ev.truncated, "gap": False, "cancelled": ev_stop.is_set()},
@@ -744,9 +1187,12 @@ class PersistentVoiceWorker:
             "worker_total_ms": total_ms,
         }
         spk_score_s = f"{spk.score:.2f}" if spk.score is not None else "na"
+        spk_snr_s = f"{spk.snr_db:.1f}" if getattr(spk, "snr_db", None) is not None else "na"
+        spk_view_s = getattr(spk, "view", "") or "na"
         log_msg = (
             f"DEC gen={generation} sess={session} utt={utt_id} action={dec.action} "
-            f"reason={dec.reason} spk={spk.status} spk_score={spk_score_s} voiced_s={spk.voiced_sec:.2f} "
+            f"reason={dec.reason} spk={spk.status} spk_score={spk_score_s} spk_view={spk_view_s} "
+            f"snr_db={spk_snr_s} voiced_s={spk.voiced_sec:.2f} "
             f"dur_ms={dur_ms} vad_ms={vad_ms} "
             f"den_ms={denoise_ms} spk_ms={speaker_ms} q_ms={queue_ms:.1f} "
             f"inf_ms={infer_ms:.1f} ipc_ms={ipc_ms:.1f} total_ms={total_ms} src={source}"
@@ -769,9 +1215,10 @@ class PersistentVoiceWorker:
                 })
         elif dec.action == "final":
             with self._state_lock:
+                session_mismatch = (self._session > session) if allow_closed_session else (session != self._session)
                 if (
                     ev_stop.is_set()
-                    or session != self._session
+                    or session_mismatch
                     or generation != self._generation
                     or (session, utt_id) in self._stopped_utts
                 ):
@@ -847,6 +1294,10 @@ class PersistentVoiceWorker:
             self._generation = gen
             profile = str(msg.get("profile") or "qwen-0.6b")
             device = str(msg.get("device") or "cuda:0")
+            if isinstance(msg.get("pace"), str) and msg["pace"] in PACE_PRESETS:
+                self._pace = msg["pace"]
+                s_ms, p_ms, t_ms = PACE_PRESETS[self._pace]
+                self._vad_cfg.update({"silence_ms": s_ms, "preroll_ms": p_ms, "tail_ms": t_ms})
             if isinstance(msg.get("vad"), dict):
                 self._vad_cfg.update(msg["vad"])
             if "input_device" in msg:
@@ -864,6 +1315,21 @@ class PersistentVoiceWorker:
                 self._speaker_policy_mode = sp
             if "log_text" in msg:
                 self.log_text = bool(msg["log_text"])
+            if isinstance(msg.get("cloud_asr"), dict) and not self.stub:
+                from voice_cloud_asr import CloudAsrConfig, ModelBestO55Client, SystemLoadMonitor
+                ccfg = CloudAsrConfig.from_dict(msg["cloud_asr"])
+                self._cloud_cfg = ccfg
+                if ccfg.enabled and ccfg.api_key:
+                    self._cloud_client = ModelBestO55Client(ccfg)
+                    if self._load_monitor is None:
+                        self._load_monitor = SystemLoadMonitor()
+                    self._load_monitor.start()
+                    _vlog(f"CLOUD_ASR enabled mode={ccfg.mode} model={ccfg.model} gpu_th={ccfg.gpu_util_threshold:.0f}% cpu_th={ccfg.cpu_util_threshold:.0f}%")
+                else:
+                    self._cloud_client = None
+                    if self._load_monitor is not None:
+                        self._load_monitor.stop()
+                        self._load_monitor = None
 
             self._model_state = "loading"
             self.emitter.emit({
@@ -875,16 +1341,42 @@ class PersistentVoiceWorker:
             })
             try:
                 self._load_cpu_engines()
-                qinfo = self._load_qwen(profile, device)
-                self._profile = profile
-                self._device = device
+                cloud_only = bool(self._cloud_cfg and self._cloud_cfg.enabled and self._cloud_cfg.api_key and self._cloud_cfg.mode == "cloud")
+                eff_profile = profile
+                eff_device = device
+                if cloud_only:
+                    qinfo = {"profile": profile, "device": "cloud", "dtype": "cloud", "load_count": self._load_count, "load_ms": 0.0}
+                else:
+                    try:
+                        qinfo = self._load_qwen(profile, device)
+                        eff_device = str(qinfo.get("device", device))
+                    except Exception as q_exc:
+                        if self._cloud_cfg and self._cloud_cfg.enabled and self._cloud_cfg.api_key:
+                            _vlog(f"QWEN_LOAD_DEGRADED_TO_CLOUD err={q_exc}")
+                            qinfo = {"profile": profile, "device": "cloud-fallback", "dtype": "cloud", "load_count": self._load_count, "load_ms": 0.0}
+                        elif self._sensevoice is not None:
+                            _vlog(f"QWEN_LOAD_FALLBACK_TO_SENSEVOICE err={q_exc}")
+                            eff_profile = "sensevoice"
+                            eff_device = "cpu"
+                            self._load_count += 1
+                            qinfo = {"profile": "sensevoice", "device": "cpu", "dtype": "int8", "load_count": self._load_count, "load_ms": 0.0}
+                        else:
+                            raise
+                self._profile = eff_profile
+                self._device = eff_device
                 self._model_state = "ready"
+                cloud_desc = f"{self._cloud_cfg.enabled}/{self._cloud_cfg.mode}" if self._cloud_cfg is not None else "off"
+                _vlog(
+                    f"MODEL_READY gen={self._generation} op=init profile={eff_profile} "
+                    f"device={qinfo.get('device', eff_device)} load_ms={qinfo.get('load_ms', 0.0)} "
+                    f"cloud_asr={cloud_desc}"
+                )
                 self.emitter.emit({
                     "kind": "ready",
                     "generation": self._generation,
                     "request_id": req_id,
-                    "profile": profile,
-                    "device": device,
+                    "profile": eff_profile,
+                    "device": eff_device,
                     "mic": "closed",
                     "load_count": qinfo.get("load_count", self._load_count),
                     "dtype": qinfo.get("dtype", ""),
@@ -945,7 +1437,64 @@ class PersistentVoiceWorker:
                 else:
                     self._open_mic(req_id, session)
             else:
+                flush_req = bool(msg.get("flush", False))
+                flush_job = None
+                if flush_req and not self.stub and self._frontend is not None:
+                    with self._engine_lock:
+                        if self._frontend.in_speech:
+                            slice_audio = self._frontend.active_speech_audio(max_s=30.0)
+                            if slice_audio is not None and slice_audio.size >= 3200:
+                                from voice_audio import AudioEvent
+                                utt_id = self._active_utt_id or (self._utt_counter + 1)
+                                if utt_id > self._utt_counter:
+                                    self._utt_counter = utt_id
+                                if (session, utt_id) not in self._stopped_utts:
+                                    ev_flush = AudioEvent(
+                                        kind="utterance",
+                                        start_sample=0,
+                                        end_sample=int(slice_audio.size),
+                                        samples=slice_audio,
+                                        speaker_samples=slice_audio,
+                                    )
+                                    flush_job = (
+                                        self._generation,
+                                        session,
+                                        utt_id,
+                                        ev_flush,
+                                        self._active_utt_preview,
+                                    )
                 self._close_mic(session=session, request_id=req_id, emit_state=True)
+                if flush_job is not None:
+                    gen_f, sess_f, utt_f, ev_f, prev_f = flush_job
+                    threading.Thread(
+                        target=self._finalize_utterance,
+                        args=(gen_f, sess_f, utt_f, ev_f, prev_f, threading.Event(), 0.0, 0.0, 0.0, True),
+                        daemon=True,
+                    ).start()
+            return True
+
+        if kind == "set_pace":
+            pace = str(msg.get("pace") or "").strip().lower()
+            if pace not in PACE_PRESETS:
+                self.emitter.emit({
+                    "kind": "error", "generation": self._generation, "request_id": req_id,
+                    "reason": "protocol_error", "message": f"unsupported pace: {pace!r}",
+                })
+                return True
+            s_ms, p_ms, t_ms = PACE_PRESETS[pace]
+            self._pace = pace
+            self._vad_cfg.update({"silence_ms": s_ms, "preroll_ms": p_ms, "tail_ms": t_ms})
+            with self._engine_lock:
+                if self._frontend is not None:
+                    self._frontend.update_vad_pace(silence_ms=s_ms, preroll_ms=p_ms, tail_ms=t_ms)
+            _vlog(f"PACE_SET gen={self._generation} pace={pace} silence_ms={s_ms}")
+            self.emitter.emit({
+                "kind": "pace",
+                "generation": self._generation,
+                "request_id": req_id,
+                "pace": pace,
+                "silence_ms": s_ms,
+            })
             return True
 
         if kind == "reset_session":
@@ -985,15 +1534,20 @@ class PersistentVoiceWorker:
             })
             try:
                 qinfo = self._load_qwen(profile, device)
+                eff_device = str(qinfo.get("device", device))
                 self._profile = profile
-                self._device = device
+                self._device = eff_device
                 self._model_state = "ready"
+                _vlog(
+                    f"MODEL_READY gen={self._generation} op=switch_model profile={profile} "
+                    f"device={eff_device} load_ms={qinfo.get('load_ms', 0.0)}"
+                )
                 self.emitter.emit({
                     "kind": "ready",
                     "generation": self._generation,
                     "request_id": req_id,
                     "profile": profile,
-                    "device": device,
+                    "device": eff_device,
                     "mic": "closed",
                     "load_count": qinfo.get("load_count", self._load_count),
                     "dtype": qinfo.get("dtype", ""),

@@ -23,6 +23,7 @@ import httpx
 from PIL import Image, ImageDraw
 
 from control import Refused, validate
+from proxy_util import detect_proxy_for_url
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -298,11 +299,16 @@ class MultimodalClient:
     def __init__(self, config: ModelConfig):
         self.config = config
         read_t = max(60.0, float(config.timeout_s or 90.0))
-        self._http = httpx.Client(
-            timeout=httpx.Timeout(connect=15.0, read=read_t, write=30.0, pool=15.0),
-            follow_redirects=True,
-            limits=httpx.Limits(max_keepalive_connections=4, max_connections=8, keepalive_expiry=15.0),
-        )
+        proxy_url = detect_proxy_for_url(config.base_url or "", model=config.model or "")
+        client_kwargs: dict = {
+            "timeout": httpx.Timeout(connect=15.0, read=read_t, write=30.0, pool=15.0),
+            "follow_redirects": True,
+            "limits": httpx.Limits(max_keepalive_connections=4, max_connections=8, keepalive_expiry=15.0),
+            "trust_env": False,
+        }
+        if proxy_url:
+            client_kwargs["proxy"] = proxy_url
+        self._http = httpx.Client(**client_kwargs)
 
     def close(self):
         try:

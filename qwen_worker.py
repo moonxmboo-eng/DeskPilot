@@ -127,13 +127,17 @@ def _emit(obj: dict[str, Any]) -> None:
 
 
 
+DECODE_CHUNK_STEPS = 4
+
+
 class _FastQwenDecoder:
-    """Lossless StaticCache + CUDA Graph decode accelerator for Qwen3ASRModel (BF16).
+    """Lossless StaticCache + Multi-Step CUDA Graph decode accelerator for Qwen3ASRModel (BF16).
 
     Replaces Transformers eager per-token `generate()` kernel launch overhead on Windows WDDM
     while keeping identical official weights, prompt template, and greedy decoding.
-    Automatically falls back to `qwen_model.transcribe(...)` when graph capture is unavailable
-    or when sequence length exceeds `max_cache_len`.
+    Uses a high-priority CUDA stream and a 4-step CUDA Graph (`_graph_k4`) with in-graph
+    position/mask updates to cut Windows WDDM CPU<->GPU sync stalls by 4x under heavy 3D game load.
+    Automatically falls back to 1-step graph or `qwen_model.transcribe(...)` when needed.
     """
 
     def __init__(
@@ -148,13 +152,17 @@ class _FastQwenDecoder:
         self.device = device
         self.max_new_tokens = int(max_new_tokens)
         self.max_cache_len = int(max_cache_len)
+        self._stream: Any = None
         self._graph: Any = None
+        self._graph_k4: Any = None
         self._static_cache: Any = None
         self._buf_token: Any = None
         self._buf_cpos: Any = None
         self._buf_pos3: Any = None
         self._buf_mask: Any = None
+        self._buf_zero: Any = None
         self._buf_next_token: Any = None
+        self._buf_chunk: Any = None
         self._eos_ids: set[int] = {151643, 151645}
         self._base_prompt: str = ""
         self._dtype: Any = None
@@ -168,7 +176,12 @@ class _FastQwenDecoder:
     def has_graph(self) -> bool:
         return self._graph is not None
 
-    def _decode_step_fn(self) -> None:
+    @property
+    def has_chunk_graph(self) -> bool:
+        return self._graph_k4 is not None
+
+    def _decode_step_fn(self, chunk_slot: int | None = None) -> None:
+        self._buf_mask.scatter_(3, self._buf_cpos.view(1, 1, 1, 1), self._buf_zero)
         thinker = self.qwen_model.model.thinker
         emb = thinker.get_input_embeddings()(self._buf_token)
         pe = thinker.model.rotary_emb(emb, self._buf_pos3)
@@ -185,7 +198,13 @@ class _FastQwenDecoder:
             )
         h = thinker.model.norm(h)
         logits = thinker.lm_head(h)
-        self._buf_next_token.copy_(logits[:, -1:, :].argmax(dim=-1))
+        next_tok = logits[:, -1:, :].argmax(dim=-1)
+        self._buf_next_token.copy_(next_tok)
+        self._buf_token.copy_(next_tok)
+        if chunk_slot is not None:
+            self._buf_chunk[chunk_slot].copy_(next_tok.view(()))
+        self._buf_cpos.add_(1)
+        self._buf_pos3.add_(1)
 
     def _fallback_transcribe(self, audio16: np.ndarray, context: str) -> tuple[str, str]:
         import torch
@@ -221,6 +240,11 @@ class _FastQwenDecoder:
             self._dtype = getattr(self.qwen_model.model, "dtype", torch.bfloat16)
             self._min_val = float(torch.finfo(self._dtype).min)
 
+            try:
+                self._stream = torch.cuda.Stream(device=self.device, priority=-1)
+            except Exception:
+                self._stream = torch.cuda.Stream(device=self.device)
+
             self._static_cache = StaticCache(config=thinker.model.config, max_cache_len=self.max_cache_len)
             self._buf_token = torch.zeros((1, 1), dtype=torch.long, device=self.device)
             self._buf_cpos = torch.zeros((1,), dtype=torch.long, device=self.device)
@@ -228,11 +252,13 @@ class _FastQwenDecoder:
             self._buf_mask = torch.full(
                 (1, 1, 1, self.max_cache_len), self._min_val, dtype=self._dtype, device=self.device
             )
+            self._buf_zero = torch.zeros((1, 1, 1, 1), dtype=self._dtype, device=self.device)
             self._buf_next_token = torch.zeros((1, 1), dtype=torch.long, device=self.device)
+            self._buf_chunk = torch.zeros((DECODE_CHUNK_STEPS,), dtype=torch.long, device=self.device)
 
             # Single short prefill initializes audio_tower, thinker.model, and lazy StaticCache buffers.
             warm_audio = np.zeros(4000, dtype=np.float32)
-            with torch.inference_mode():
+            with torch.inference_mode(), torch.cuda.stream(self._stream):
                 w_inp = self.qwen_model.processor(
                     text=[self._base_prompt], audio=[warm_audio], return_tensors="pt", padding=True
                 )
@@ -248,27 +274,42 @@ class _FastQwenDecoder:
                     use_cache=True,
                     cache_position=torch.arange(w_len, device=self.device),
                 )
-                self._buf_cpos.fill_(w_len)
-                self._buf_pos3.fill_(w_len)
-                self._buf_mask.fill_(self._min_val)
-                self._buf_mask[:, :, :, : w_len + 1] = 0.0
 
-                side_stream = torch.cuda.Stream(device=self.device)
-                side_stream.wait_stream(torch.cuda.current_stream(self.device))
-                with torch.cuda.stream(side_stream):
-                    for _ in range(3):
-                        self._decode_step_fn()
-                torch.cuda.current_stream(self.device).wait_stream(side_stream)
+                def _reset_warm_step() -> None:
+                    self._buf_cpos.fill_(w_len)
+                    self._buf_pos3.fill_(w_len)
+                    self._buf_mask.fill_(self._min_val)
+                    self._buf_mask[:, :, :, :w_len] = 0.0
 
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    self._decode_step_fn()
-                self._graph = graph
+                for _ in range(3):
+                    _reset_warm_step()
+                    self._decode_step_fn(0)
+
+                _reset_warm_step()
+                graph_k1 = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph_k1, stream=self._stream):
+                    self._decode_step_fn(None)
+                self._graph = graph_k1
+                _reset_warm_step()
                 self._graph.replay()
-            torch.cuda.synchronize(self.device)
+
+                try:
+                    _reset_warm_step()
+                    graph_k4 = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph_k4, stream=self._stream):
+                        for slot in range(DECODE_CHUNK_STEPS):
+                            self._decode_step_fn(slot)
+                    self._graph_k4 = graph_k4
+                    _reset_warm_step()
+                    self._graph_k4.replay()
+                except Exception:
+                    self._graph_k4 = None
+            self._stream.synchronize()
         except Exception:
             # Safe fallback to native eager transcribe (never silently switches to CPU).
+            self._stream = None
             self._graph = None
+            self._graph_k4 = None
             self._static_cache = None
             warm_audio = np.zeros(4000, dtype=np.float32)
             with torch.inference_mode():
@@ -280,7 +321,7 @@ class _FastQwenDecoder:
         return round((time.perf_counter() - t_warm) * 1000.0, 1)
 
     def transcribe(self, audio16: np.ndarray, context: str = "") -> tuple[str, str]:
-        if self._graph is None or self._static_cache is None:
+        if self._graph is None or self._static_cache is None or self._stream is None:
             return self._fallback_transcribe(audio16, context)
 
         import torch
@@ -302,8 +343,8 @@ class _FastQwenDecoder:
         from transformers.cache_utils import DynamicCache
 
         thinker = self.qwen_model.model.thinker
-        with torch.inference_mode():
-            inputs = inputs.to(self.device).to(self._dtype)
+        with torch.inference_mode(), torch.cuda.stream(self._stream):
+            inputs = inputs.to(self.device, non_blocking=True).to(self._dtype)
             # Prefill into DynamicCache so SDPA selects the exact same causal kernel as native generate()
             # (0.0 logit diff), then copy the populated K/V prefix into StaticCache for CUDA Graph decode.
             dyn_cache = DynamicCache(config=thinker.model.config)
@@ -340,16 +381,29 @@ class _FastQwenDecoder:
             self._buf_mask.fill_(self._min_val)
             self._buf_mask[:, :, :, :seq_len] = 0.0
             self._buf_token.copy_(first_tok)
+            self._buf_cpos.fill_(seq_len)
+            self._buf_pos3.fill_(seq_len + delta)
             cur_pos = seq_len
+
             while generated[-1] not in self._eos_ids and len(generated) < self.max_new_tokens and cur_pos < self.max_cache_len:
-                self._buf_cpos.fill_(cur_pos)
-                self._buf_pos3.fill_(cur_pos + delta)
-                self._buf_mask[:, :, :, cur_pos] = 0.0
-                self._graph.replay()
-                tok_id = int(self._buf_next_token.item())
-                generated.append(tok_id)
-                self._buf_token.copy_(self._buf_next_token)
-                cur_pos += 1
+                if (
+                    self._graph_k4 is not None
+                    and (cur_pos + DECODE_CHUNK_STEPS) <= self.max_cache_len
+                    and (len(generated) + DECODE_CHUNK_STEPS) <= self.max_new_tokens
+                ):
+                    self._graph_k4.replay()
+                    chunk_ids = self._buf_chunk.tolist()
+                    cur_pos += DECODE_CHUNK_STEPS
+                    for tid in chunk_ids:
+                        tid_i = int(tid)
+                        generated.append(tid_i)
+                        if tid_i in self._eos_ids:
+                            break
+                else:
+                    self._graph.replay()
+                    tok_id = int(self._buf_next_token.item())
+                    cur_pos += 1
+                    generated.append(tok_id)
 
         raw_decoded = self.qwen_model.processor.tokenizer.decode(
             generated, skip_special_tokens=True, clean_up_tokenization_spaces=False
@@ -429,6 +483,8 @@ def _load_qwen_model(resource_root: Path, profile: str, device: str = "cuda:0") 
         "load_ms": load_ms,
         "warmup_ms": warmup_ms,
         "cuda_graph": bool(fast_model.has_graph),
+        "cuda_graph_chunk": bool(fast_model.has_chunk_graph),
+        "cuda_stream_priority": getattr(fast_model._stream, "priority", 0) if fast_model._stream is not None else 0,
         "load_count": 1,
         "pid": os.getpid(),
     }
@@ -442,6 +498,10 @@ def _transcribe_one(model: Any, audio16: np.ndarray, context: str, device: str) 
     t0 = time.perf_counter()
     if isinstance(model, _FastQwenDecoder):
         text, lang = model.transcribe(audio16, context=ctx)
+        if model._stream is not None:
+            model._stream.synchronize()
+        else:
+            torch.cuda.synchronize(device)
     else:
         with torch.inference_mode():
             res = model.transcribe(
@@ -453,7 +513,7 @@ def _transcribe_one(model: Any, audio16: np.ndarray, context: str, device: str) 
         item = res[0] if isinstance(res, (list, tuple)) and res else res
         text = str(getattr(item, "text", "") or "").strip()
         lang = str(getattr(item, "language", "") or "")
-    torch.cuda.synchronize(device)
+        torch.cuda.synchronize(device)
     infer_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     extra = {
         "language": lang,

@@ -1,4 +1,8 @@
-//! Native Win32 Win11 dark rounded floating pill HUD + WS_EX_NOACTIVATE reply bubble + Settings dialog + Voice input.
+//! Native floating command palette, reply bubble and configuration windows.
+mod skin;
+mod timbre;
+pub(crate) mod ink;
+use skin::*;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::ptr;
@@ -14,25 +18,29 @@ use crate::win32::*;
 
 const WM_UI_WAKE: UINT = WM_APP + 1;
 const TIMER_FOCUS_TRACK: usize = 1;
+const TIMER_VOICE_ANIM: usize = 2;
 
-const PILL_W: i32 = 522;
-const PILL_H: i32 = 46;
-const TIMER_X: i32 = 330;
-const TIMER_Y: i32 = 7;
-const TIMER_W: i32 = 56;
-const TIMER_H: i32 = 32;
+// Logical dimensions. Keep the button hit areas in sync with their drawings.
+const PILL_W: i32 = 524;
+const PILL_H: i32 = 56;
+const PEN_X: i32 = 270;
+const TIMER_X: i32 = 310;
+const TIMER_Y: i32 = 10;
+const TIMER_W: i32 = 72;
+const TIMER_H: i32 = 36;
 const MIC_X: i32 = 392;
-const MIC_Y: i32 = 7;
-const MIC_W: i32 = 34;
-const MIC_H: i32 = 32;
+const MIC_Y: i32 = 10;
+const MIC_W: i32 = 36;
+const MIC_H: i32 = 36;
 const SET_X: i32 = 432;
-const SET_Y: i32 = 7;
-const SET_W: i32 = 34;
-const SET_H: i32 = 32;
-const BTN_X: i32 = 474;
-const BTN_Y: i32 = 7;
-const BTN_W: i32 = 38;
-const BTN_H: i32 = 32;
+const SET_Y: i32 = 10;
+const SET_W: i32 = 36;
+const SET_H: i32 = 36;
+const BTN_X: i32 = 476;
+const BTN_Y: i32 = 8;
+const BTN_W: i32 = 40;
+const BTN_H: i32 = 40;
+const TIMER_PILOT: usize = 4;
 
 const MENU_NEW_SESSION: usize = 1001;
 const MENU_SETTINGS: usize = 1002;
@@ -46,6 +54,18 @@ const MENU_VOICE_UNLOAD: usize = 1009;
 const MENU_TTS_SPEAK_LAST: usize = 1010;
 const MENU_TTS_TOGGLE: usize = 1011;
 const MENU_TTS_MODE: usize = 1012;
+const MENU_RESUME_SESSION: usize = 1013;
+const MENU_MANAGE_PROVIDERS: usize = 1014;
+const MENU_VOICE_SV: usize = 1015;
+const MENU_VOICE_PACE: usize = 1016;
+const MENU_VOICE_ACTIVATION: usize = 1017;
+const MENU_VOICE_FASTPATH: usize = 1018;
+const MENU_INK: usize = 1019;
+const MENU_CANVAS: usize = 1020;
+const MENU_HIDE_INK: usize = 1021;
+const MENU_INK_MODE: usize = 1022;
+const MENU_INK_VOICE: usize = 1023;
+const MENU_INK_REPLAY: usize = 1024;
 
 const SET_ID_PROVIDER: usize = 2000;
 const SET_ID_MODEL: usize = 2001;
@@ -60,7 +80,24 @@ const SET_ID_VOICE_UNLOAD: usize = 2009;
 const SET_ID_TTS_TOGGLE: usize = 2010;
 const SET_ID_TTS_MODE: usize = 2011;
 const SET_ID_TTS_STOP: usize = 2012;
+const SET_ID_MANAGE_PROVIDERS: usize = 2013;
+const SET_ID_VOICE_SV: usize = 2014;
+
+const PROV_ID_EXISTING: usize = 2100;
+const PROV_ID_ID: usize = 2101;
+const PROV_ID_NAME: usize = 2102;
+const PROV_ID_URL: usize = 2103;
+const PROV_ID_WIRE: usize = 2104;
+const PROV_ID_AUTH_MODE: usize = 2105;
+const PROV_ID_AUTH_VAL: usize = 2106;
+const PROV_ID_AUTH_LBL: usize = 2107;
+const PROV_ID_STATUS: usize = 2108;
+const PROV_ID_DELETE: usize = 2109;
+const PROV_ID_CANCEL: usize = 2110;
+const PROV_ID_SAVE: usize = 2111;
+
 const FOLLOW_CODEX_LABEL: &str = "(跟随 Codex)";
+const NEW_PROVIDER_LABEL: &str = "(新建供应商)";
 
 static GLOBAL_UI: OnceLock<Arc<UiHub>> = OnceLock::new();
 static mut ORIG_EDIT_PROC: WNDPROC = None;
@@ -74,9 +111,15 @@ pub struct UiHub {
 }
 
 pub enum UiUpdate {
+    Ink(ink::Request),
+    LessonStart { seq: u64, drawing: bool, instant: Option<bool>, voice: Option<bool> },
+    LessonEnd { seq: u64, success: bool },
     Status { state: String, text: String },
     Bubble { text: String, kind: String },
     VoiceState { active: bool, text: String },
+    VoiceLevel(f32),
+    VoiceSettling { remaining_ms: u32 },
+    VoiceContinued,
     ReviewFill { text: String, reason: String },
     TtsState { speaking: bool },
     TurnSpeakable { reply_text: String, short_feedback: String },
@@ -103,11 +146,7 @@ fn format_task_elapsed(elapsed: Duration) -> String {
     }
 }
 
-/// Update task timer state on a UI status event.
-/// Returns `false` if an intermediate `"ready"`/`"done"` status arrived while the bridge turn is
-/// still running (e.g. from `daemon_cb` after a single screenshot/click RPC), so the caller keeps
-/// the running indicator and timer intact.
-const DEFAULT_EDIT_CUE: &str = "输入指令… (Enter 发送，右键菜单/双击圆点设置)";
+const DEFAULT_EDIT_CUE: &str = "想让我做什么？";
 
 fn edit_cue_for_status(state: &str, text: &str) -> String {
     let clean = text.trim();
@@ -120,13 +159,14 @@ fn edit_cue_for_status(state: &str, text: &str) -> String {
 }
 
 fn edit_cue_color_for(state: &str) -> COLORREF {
-    match state {
-        "running" => rgb(147, 197, 253),
-        "listening" => rgb(253, 164, 175),
-        "waiting" | "paused" => rgb(253, 224, 71),
-        "error" => rgb(252, 165, 165),
-        _ => rgb(130, 145, 168),
-    }
+    color(match state {
+        "running" => IRIS,
+        "listening" => 0xB02C67,
+        "waiting" => 0x985208,
+        "error" => 0xBE244A,
+        "paused" => 0x54586E,
+        _ => MUTED,
+    })
 }
 
 unsafe fn apply_edit_cue(edit_hwnd: HWND, _cue: &str) {
@@ -136,6 +176,7 @@ unsafe fn apply_edit_cue(edit_hwnd: HWND, _cue: &str) {
     }
 }
 
+/// Keep the timer running across intermediate ready events from individual RPCs.
 fn apply_task_timer_transition(
     started_at: &mut Option<Instant>,
     last_elapsed: &mut Option<Duration>,
@@ -189,6 +230,7 @@ pub struct UiVisualState {
     pub edit_hwnd: isize,
     pub bubble_hwnd: isize,
     pub settings_hwnd: isize,
+    pub provider_mgr_hwnd: isize,
     pub status_state: String,
     pub status_text: String,
     pub bubble_text: String,
@@ -202,9 +244,16 @@ pub struct UiVisualState {
     pub drag_offset_x: i32,
     pub drag_offset_y: i32,
     pub btn_hover: bool,
+    pen_hover: bool,
     pub mic_hover: bool,
     pub set_hover: bool,
     pub voice_active: bool,
+    pub voice_level_target: f32,
+    pub voice_level_bars: [f32; 5],
+    pub voice_settling_total_ms: u32,
+    pub voice_settling_until: Option<Instant>,
+    pub mic_ptt_held: bool,
+    pub f6_ptt_held: bool,
     pub voice: Option<Arc<VoiceController>>,
     pub tts: Option<Arc<TtsController>>,
     pub tts_speaking: bool,
@@ -215,11 +264,14 @@ pub struct UiVisualState {
     pub task_timer_outcome: TaskTimerOutcome,
     pub last_timer_secs: Option<u64>,
     pub bg_brush: isize,
-    pub input_brush: isize,
+    pub motion: bool,
+    animation: Motion,
+    pilot_hover: bool,
+    edit_hover: bool,
     pub font_ui: isize,
     pub font_bold: isize,
     pub font_small: isize,
-    pub font_sym: isize,
+    pub font_timer: isize,
 }
 
 impl UiHub {
@@ -235,25 +287,7 @@ impl UiHub {
 }
 
 fn border_color_for(state: &str) -> COLORREF {
-    match state {
-        "running" => rgb(59, 130, 246),
-        "listening" => rgb(244, 63, 94),
-        "waiting" => rgb(245, 158, 11),
-        "paused" => rgb(100, 116, 139),
-        "error" => rgb(239, 68, 68),
-        _ => rgb(38, 48, 66),
-    }
-}
-
-fn orb_color_for(state: &str) -> COLORREF {
-    match state {
-        "running" => rgb(59, 130, 246),
-        "listening" => rgb(244, 63, 94),
-        "waiting" => rgb(245, 158, 11),
-        "paused" => rgb(148, 163, 184),
-        "error" => rgb(239, 68, 68),
-        _ => rgb(16, 185, 129),
-    }
+    color(rim_for(state))
 }
 
 fn review_reason_zh(reason: &str) -> &'static str {
@@ -268,8 +302,12 @@ fn review_reason_zh(reason: &str) -> &'static str {
     }
 }
 
-unsafe fn style_win11_dark(hwnd: HWND, border_color: COLORREF) {
-    let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+unsafe fn style_window(hwnd: HWND, border_color: COLORREF, private: bool) {
+    // Ordinary screenshots and recordings should include the command bar.
+    // Configuration dialogs and the reply window keep their previous protection.
+    if private {
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+    }
     let pref: INT = DWMWCP_ROUND;
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -294,10 +332,10 @@ unsafe fn set_border(hwnd: HWND, border_color: COLORREF) {
     );
 }
 
-unsafe fn make_font_face(px: i32, weight: i32, face: &str) -> HFONT {
+unsafe fn make_font_face(size: i32, weight: i32, face: &str) -> HFONT {
     let face = to_wide(face);
     CreateFontW(
-        -px,
+        -px(size),
         0,
         0,
         0,
@@ -368,8 +406,9 @@ unsafe fn reposition_bubble(hub: &UiHub) {
     if GetWindowRect(pill_hwnd, &mut pr) == 0 {
         return;
     }
-    let bw = PILL_W;
-    let text_w = if show_speak_btn { bw - 70 } else { bw - 44 };
+    let bw = px(PILL_W);
+    let view = bubble_view(bw, 0, kind == "review", show_speak_btn);
+    let text_w = view.right - view.left;
     let hdc = GetDC(bubble_hwnd);
     let old = SelectObject(hdc, font);
     let mut calc = RECT {
@@ -389,9 +428,11 @@ unsafe fn reposition_bubble(hub: &UiHub) {
     SelectObject(hdc, old);
     ReleaseDC(bubble_hwnd, hdc);
 
-    let extra_h = if kind == "review" { 36 } else { 0 };
-    let bh = (calc.bottom + 30 + extra_h).clamp(48 + extra_h, BUBBLE_MAX_HEIGHT + extra_h);
-    let viewport_h = (bh - 12 - if kind == "review" { 40 } else { 12 }).max(20);
+    let extra_h = if kind == "review" { px(35) } else { 0 };
+    // Round both margins independently, just as in bubble_view at fractional DPI.
+    let bh = (calc.bottom + view.top - view.bottom)
+        .clamp(px(52) + extra_h, px(BUBBLE_MAX_HEIGHT) + extra_h);
+    let viewport_h = bh + view.bottom - view.top;
     let max_scroll = (calc.bottom - viewport_h).max(0);
     let is_streaming = kind == "live" || kind == "partial";
     let start_timer = {
@@ -418,7 +459,16 @@ unsafe fn reposition_bubble(hub: &UiHub) {
         KillTimer(bubble_hwnd, TIMER_BUBBLE_SCROLL);
     }
     let bx = pr.left;
-    let by = (pr.top - bh - 10).max(12);
+    let by = if pr.top >= bh + px(12) {
+        pr.top - bh - px(8)
+    } else {
+        pr.bottom + px(8)
+    };
+    let mut old_rect = RECT::default();
+    GetWindowRect(bubble_hwnd, &mut old_rect);
+    if old_rect.bottom - old_rect.top != bh || old_rect.right - old_rect.left != bw {
+        clip_corners(bubble_hwnd, bw, bh, 18);
+    }
     SetWindowPos(
         bubble_hwnd,
         HWND_TOPMOST,
@@ -463,6 +513,23 @@ unsafe extern "system" fn edit_subclass_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE {
+        if let Some(hub) = GLOBAL_UI.get() {
+            let hover = msg == WM_MOUSEMOVE;
+            let mut st = hub.state.lock().unwrap();
+            if hover != st.edit_hover {
+                st.edit_hover = hover;
+                let pill = st.pill_hwnd as HWND;
+                drop(st);
+                if hover {
+                    track_leave(hwnd);
+                }
+                if !pill.is_null() {
+                    update_motion(pill, hub);
+                }
+            }
+        }
+    }
     if msg == WM_KEYDOWN && wparam == 0x0D {
         // Enter -> submit without beep
         if let Some(hub) = GLOBAL_UI.get() {
@@ -507,7 +574,11 @@ unsafe extern "system" fn edit_subclass_proc(
                 let (cue_text, cue_color, font_ui) = {
                     let st = hub.state.lock().unwrap();
                     (
-                        edit_cue_for_status(&st.status_state, &st.status_text),
+                        if st.pen_hover {
+                            if ink::visible() { "左键编辑，右键收起".into() } else { "屏幕标注和画图说明".into() }
+                        } else {
+                            edit_cue_for_status(&st.status_state, &st.status_text)
+                        },
                         edit_cue_color_for(&st.status_state),
                         st.font_ui as HFONT,
                     )
@@ -517,7 +588,7 @@ unsafe extern "system" fn edit_subclass_proc(
                 if !hdc.is_null() {
                     let mut rc = RECT::default();
                     GetClientRect(hwnd, &mut rc);
-                    rc.left += 2;
+                    rc.left += px(1);
                     let old_font = if !font_ui.is_null() {
                         SelectObject(hdc, font_ui)
                     } else {
@@ -525,13 +596,18 @@ unsafe extern "system" fn edit_subclass_proc(
                     };
                     SetBkMode(hdc, TRANSPARENT);
                     SetTextColor(hdc, cue_color);
-                    let wide = to_wide(&cue_text);
+                    let cue = if cue_text == DEFAULT_EDIT_CUE && GetFocus() == hwnd {
+                        "Enter 发送，右键打开菜单"
+                    } else {
+                        &cue_text
+                    };
+                    let wide = to_wide(cue);
                     DrawTextW(
                         hdc,
                         wide.as_ptr(),
                         (wide.len() - 1) as i32,
                         &mut rc,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
                     if !old_font.is_null() {
                         SelectObject(hdc, old_font);
@@ -546,6 +622,12 @@ unsafe extern "system" fn edit_subclass_proc(
     if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
         let ret = CallWindowProcW(ORIG_EDIT_PROC, hwnd, msg, wparam, lparam);
         InvalidateRect(hwnd, ptr::null(), TRUE);
+        if let Some(hub) = GLOBAL_UI.get() {
+            let pill = hub.state.lock().unwrap().pill_hwnd as HWND;
+            if !pill.is_null() {
+                update_motion(pill, hub);
+            }
+        }
         return ret;
     }
     CallWindowProcW(ORIG_EDIT_PROC, hwnd, msg, wparam, lparam)
@@ -592,6 +674,7 @@ fn clear_speakable_and_cancel_tts(hub: &UiHub) {
 unsafe fn open_context_menu(hwnd: HWND, hub: &UiHub) {
     let menu = CreatePopupMenu();
     let s1 = to_wide("新建会话 / 重置上下文");
+    let s_resume = to_wide("恢复上次会话");
     let s2 = to_wide("设置（模型与思考挡位）…");
     let s3 = to_wide(if is_paused() {
         "恢复键鼠控制"
@@ -601,16 +684,50 @@ unsafe fn open_context_menu(hwnd: HWND, hub: &UiHub) {
     let s4 = to_wide("打开运行日志 (.run.log)");
     let s5 = to_wide("退出 DeskPilot");
 
+    let s_prov = to_wide("管理 / 添加模型供应商...");
     AppendMenuW(menu, MF_STRING, MENU_NEW_SESSION, s1.as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_RESUME_SESSION, s_resume.as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_INK, to_wide("屏幕标注…").as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_CANVAS, to_wide("画图说明…").as_ptr());
+    let (mode, voice) = ink::preferences();
+    AppendMenuW(menu, MF_STRING, MENU_INK_MODE, to_wide(mode).as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_INK_VOICE, to_wide(voice).as_ptr());
+    if ink::visible() {
+        AppendMenuW(menu, MF_STRING, MENU_INK_REPLAY, to_wide("从头逐笔重播").as_ptr());
+    }
+    AppendMenuW(menu, MF_STRING, MENU_HIDE_INK, to_wide("收起标注和画布").as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(menu, MF_STRING, MENU_SETTINGS, s2.as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_MANAGE_PROVIDERS, s_prov.as_ptr());
     AppendMenuW(menu, MF_STRING, MENU_TOGGLE_PAUSE, s3.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-    let sv_06b = to_wide("语音模型：切换 Qwen3-ASR 0.6B");
-    let sv_17b = to_wide("语音模型：切换 Qwen3-ASR 1.7B");
+    let sv_fast = to_wide("语音模型：切换极速 SenseVoice (CPU)");
+    let sv_06b = to_wide("语音模型：切换 Qwen3-ASR 0.6B (GPU)");
+    let sv_17b = to_wide("语音模型：切换 Qwen3-ASR 1.7B (GPU)");
     let sv_retry = to_wide("语音模型：重试加载");
     let sv_unload = to_wide("语音模型：释放 / 卸载");
+    let vcfg = hub.state.lock().unwrap().voice.as_ref().map(|v| v.config()).unwrap_or_default();
+    let sv_pace = to_wide(if vcfg.pace == "relaxed" {
+        "语音语速：宽松 620ms（切到极速 288ms）"
+    } else {
+        "语音语速：极速 288ms（切到宽松 620ms）"
+    });
+    let sv_act = to_wide(if vcfg.activation == "hold" {
+        "开麦方式：按住说话 F6（切到点击开麦）"
+    } else {
+        "开麦方式：点击开麦（切到按住说话 F6）"
+    });
+    let sv_fp = to_wide(if vcfg.fast_commands {
+        "高频指令快车道：开启（点击关闭）"
+    } else {
+        "高频指令快车道：关闭（点击开启）"
+    });
+    AppendMenuW(menu, MF_STRING, MENU_VOICE_SV, sv_fast.as_ptr());
     AppendMenuW(menu, MF_STRING, MENU_VOICE_06B, sv_06b.as_ptr());
     AppendMenuW(menu, MF_STRING, MENU_VOICE_17B, sv_17b.as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_VOICE_PACE, sv_pace.as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_VOICE_ACTIVATION, sv_act.as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_VOICE_FASTPATH, sv_fp.as_ptr());
     AppendMenuW(menu, MF_STRING, MENU_VOICE_RETRY, sv_retry.as_ptr());
     AppendMenuW(menu, MF_STRING, MENU_VOICE_UNLOAD, sv_unload.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
@@ -658,9 +775,20 @@ unsafe fn open_context_menu(hwnd: HWND, hub: &UiHub) {
     DestroyMenu(menu);
 
     match cmd {
+        MENU_INK => ink::edit(Some(false)),
+        MENU_CANVAS => ink::edit(Some(true)),
+        MENU_HIDE_INK => ink::hide(),
+        MENU_INK_MODE => ink::cycle_mode(),
+        MENU_INK_VOICE => ink::cycle_voice(),
+        MENU_INK_REPLAY => ink::replay(),
         MENU_NEW_SESSION => {
+            ink::hide();
             clear_speakable_and_cancel_tts(hub);
             hub.bridge.reset_session();
+        }
+        MENU_RESUME_SESSION => {
+            clear_speakable_and_cancel_tts(hub);
+            hub.bridge.resume_last_session(None);
         }
         MENU_TTS_SPEAK_LAST => {
             let (tts_opt, tts_speaking, last_opt) = {
@@ -708,6 +836,11 @@ unsafe fn open_context_menu(hwnd: HWND, hub: &UiHub) {
                 text: mode_lbl.into(),
             });
         }
+        MENU_VOICE_SV => {
+            if let Some(v) = hub.state.lock().unwrap().voice.clone() {
+                v.switch_model("sensevoice");
+            }
+        }
         MENU_VOICE_06B => {
             if let Some(v) = hub.state.lock().unwrap().voice.clone() {
                 v.switch_model("qwen-0.6b");
@@ -716,6 +849,36 @@ unsafe fn open_context_menu(hwnd: HWND, hub: &UiHub) {
         MENU_VOICE_17B => {
             if let Some(v) = hub.state.lock().unwrap().voice.clone() {
                 v.switch_model("qwen-1.7b");
+            }
+        }
+        MENU_VOICE_PACE => {
+            if let Some(v) = hub.state.lock().unwrap().voice.clone() {
+                let next = if v.config().pace == "relaxed" { "fast" } else { "relaxed" };
+                let _ = v.set_pace(next);
+                hub.push_update(UiUpdate::Status {
+                    state: "ready".into(),
+                    text: if next == "relaxed" { "语音语速：宽松 (620ms)" } else { "语音语速：极速 (288ms)" }.into(),
+                });
+            }
+        }
+        MENU_VOICE_ACTIVATION => {
+            if let Some(v) = hub.state.lock().unwrap().voice.clone() {
+                let next = if v.config().activation == "hold" { "tap" } else { "hold" };
+                let _ = v.set_activation(next);
+                hub.push_update(UiUpdate::Status {
+                    state: "ready".into(),
+                    text: if next == "hold" { "开麦方式：按住说话 (F6 / 按住麦克风)" } else { "开麦方式：点击开麦" }.into(),
+                });
+            }
+        }
+        MENU_VOICE_FASTPATH => {
+            if let Some(v) = hub.state.lock().unwrap().voice.clone() {
+                let next = !v.config().fast_commands;
+                let _ = v.set_fast_commands(next);
+                hub.push_update(UiUpdate::Status {
+                    state: "ready".into(),
+                    text: if next { "高频指令快车道已开启" } else { "高频指令快车道已关闭" }.into(),
+                });
             }
         }
         MENU_VOICE_RETRY => {
@@ -729,6 +892,7 @@ unsafe fn open_context_menu(hwnd: HWND, hub: &UiHub) {
             }
         }
         MENU_SETTINGS => open_settings_window(hub),
+        MENU_MANAGE_PROVIDERS => open_provider_manager_window(hub, None),
         MENU_TOGGLE_PAUSE => {
             let next = !is_paused();
             set_paused(next);
@@ -765,7 +929,16 @@ unsafe extern "system" fn pill_wnd_proc(
             loop {
                 let item = hub.queue.lock().unwrap().pop_front();
                 let Some(upd) = item else { break };
+                let upd = match &upd {
+                    UiUpdate::Bubble { kind, .. } if kind == "done" => ink::defer_finish(upd),
+                    UiUpdate::TurnSpeakable { .. } => ink::defer_finish(upd),
+                    _ => Some(upd),
+                };
+                let Some(upd) = upd else { continue };
                 match upd {
+                    UiUpdate::Ink(req) => ink::receive(req),
+                    UiUpdate::LessonStart { seq, drawing, instant, voice } => ink::begin(seq, drawing, instant, voice),
+                    UiUpdate::LessonEnd { seq, success } => ink::end(seq, success),
                     UiUpdate::Status { state, text } => {
                         let bridge_running = hub.bridge.is_running();
                         let now = Instant::now();
@@ -793,15 +966,22 @@ unsafe extern "system" fn pill_wnd_proc(
                         };
                         if let Some((st_name, edit_hwnd, cue)) = visual_update {
                             set_border(hwnd, border_color_for(&st_name));
+                            update_motion(hwnd, hub);
                             apply_edit_cue(edit_hwnd, &cue);
                             InvalidateRect(hwnd, ptr::null(), FALSE);
                         }
                     }
                     UiUpdate::Bubble { text, kind } => {
-                        {
+                        let changed = {
                             let mut st = hub.state.lock().unwrap();
                             let changed = st.bubble_text != text || st.bubble_kind != kind;
                             let is_streaming = kind == "live" || kind == "partial";
+                            if changed && (!is_streaming || st.bubble_kind != kind) {
+                                st.animation.reveal();
+                                if kind == "done" {
+                                    st.animation.celebrate();
+                                }
+                            }
                             st.bubble_text = text;
                             st.bubble_kind = kind;
                             if changed && !is_streaming {
@@ -811,13 +991,22 @@ unsafe extern "system" fn pill_wnd_proc(
                             } else if is_streaming {
                                 st.bubble_auto_scroll = false;
                             }
+                            changed
+                        };
+                        if changed {
+                            reposition_bubble(hub);
+                            update_motion(hwnd, hub);
                         }
-                        reposition_bubble(hub);
                     }
                     UiUpdate::VoiceState { active, text } => {
                         let (state_for_border, edit_hwnd, cue) = {
                             let mut st = hub.state.lock().unwrap();
                             st.voice_active = active;
+                            if !active {
+                                st.voice_level_target = 0.0;
+                                st.voice_level_bars = [0.0; 5];
+                                st.voice_settling_until = None;
+                            }
                             if !text.is_empty() && st.status_state != "running" {
                                 st.status_state = if active { "listening".into() } else { "ready".into() };
                                 st.status_text = text;
@@ -828,15 +1017,36 @@ unsafe extern "system" fn pill_wnd_proc(
                             let cue = edit_cue_for_status(&st.status_state, &st.status_text);
                             (st.status_state.clone(), st.edit_hwnd as HWND, cue)
                         };
+                        if active {
+                            SetTimer(hwnd, TIMER_VOICE_ANIM, 50, ptr::null());
+                        } else {
+                            KillTimer(hwnd, TIMER_VOICE_ANIM);
+                        }
                         set_border(hwnd, border_color_for(&state_for_border));
+                        update_motion(hwnd, hub);
                         apply_edit_cue(edit_hwnd, &cue);
                         InvalidateRect(hwnd, ptr::null(), FALSE);
+                    }
+                    UiUpdate::VoiceLevel(lvl) => {
+                        let mut st = hub.state.lock().unwrap();
+                        st.voice_level_target = lvl.clamp(0.0, 1.0);
+                    }
+                    UiUpdate::VoiceSettling { remaining_ms } => {
+                        let mut st = hub.state.lock().unwrap();
+                        let rem = remaining_ms.max(40);
+                        st.voice_settling_total_ms = rem;
+                        st.voice_settling_until = Some(Instant::now() + Duration::from_millis(rem as u64));
+                    }
+                    UiUpdate::VoiceContinued => {
+                        let mut st = hub.state.lock().unwrap();
+                        st.voice_settling_until = None;
                     }
                     UiUpdate::ReviewFill { text, reason } => {
                         let edit_hwnd = {
                             let mut st = hub.state.lock().unwrap();
                             st.bubble_text = format!("待确认（{}）：{}", review_reason_zh(&reason), text);
                             st.bubble_kind = "review".into();
+                            st.animation.reveal();
                             st.bubble_scroll_y = 0.0;
                             st.bubble_scroll_hold_ticks = BUBBLE_SCROLL_HOLD_TICKS;
                             st.bubble_auto_scroll = true;
@@ -849,6 +1059,7 @@ unsafe extern "system" fn pill_wnd_proc(
                             SetWindowTextW(edit_hwnd, wt.as_ptr());
                         }
                         set_border(hwnd, border_color_for("waiting"));
+                        update_motion(hwnd, hub);
                         reposition_bubble(hub);
                         InvalidateRect(hwnd, ptr::null(), FALSE);
                     }
@@ -873,7 +1084,7 @@ unsafe extern "system" fn pill_wnd_proc(
                         };
                         if let Some(t) = tts_opt {
                             let cfg = t.config();
-                            if cfg.enabled {
+                            if cfg.enabled && !ink::owns_feedback() {
                                 if cfg.mode == "auto" {
                                     t.speak(reply_text);
                                 } else if cfg.mode == "short_feedback" {
@@ -882,7 +1093,8 @@ unsafe extern "system" fn pill_wnd_proc(
                             }
                         }
                         if !bubble_hwnd.is_null() && IsWindowVisible(bubble_hwnd) != 0 {
-                            InvalidateRect(bubble_hwnd, ptr::null(), FALSE);
+                            // The read-aloud control now reserves space on the right.
+                            reposition_bubble(hub);
                         }
                     }
                 }
@@ -890,8 +1102,46 @@ unsafe extern "system" fn pill_wnd_proc(
             0
         }
         WM_TIMER => {
-            if wparam == TIMER_FOCUS_TRACK {
+            if wparam == ink::PLAY_TIMER {
+                ink::tick();
+            } else if wparam == TIMER_PILOT {
+                update_motion(hwnd, hub);
+            } else if wparam == TIMER_FOCUS_TRACK {
                 crate::input::note_foreground(GetForegroundWindow() as isize);
+                // Hold-to-Talk (PTT) polling for F6 (VK_F6 = 0x75) when activation == "hold"
+                let ptt_action: Option<(Arc<VoiceController>, Option<Arc<TtsController>>, bool)> = {
+                    let mut st = hub.state.lock().unwrap();
+                    if let Some(v) = st.voice.clone() {
+                        if v.config().activation == "hold" {
+                            let down = (GetAsyncKeyState(0x75) as u16 & 0x8000) != 0;
+                            if down && !st.f6_ptt_held {
+                                st.f6_ptt_held = true;
+                                Some((v, st.tts.clone(), true))
+                            } else if !down && st.f6_ptt_held {
+                                st.f6_ptt_held = false;
+                                Some((v, None, false))
+                            } else {
+                                None
+                            }
+                        } else {
+                            st.f6_ptt_held = false;
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((v, tts_opt, pressed)) = ptt_action {
+                    if pressed {
+                        if let Some(t) = tts_opt.filter(|t| t.is_speaking()) {
+                            t.cancel();
+                        }
+                        v.set_listening(true);
+                    } else {
+                        v.stop_and_flush_mic();
+                    }
+                    InvalidateRect(hwnd, ptr::null(), FALSE);
+                }
                 let need_repaint = {
                     let mut st = hub.state.lock().unwrap();
                     if let Some(started) = st.task_started_at {
@@ -907,233 +1157,80 @@ unsafe extern "system" fn pill_wnd_proc(
                     }
                 };
                 if need_repaint {
-                    let timer_rc = RECT {
-                        left: TIMER_X,
-                        top: TIMER_Y,
-                        right: TIMER_X + TIMER_W,
-                        bottom: TIMER_Y + TIMER_H,
-                    };
+                    let timer_rc = area(TIMER_X, TIMER_Y, TIMER_W, TIMER_H);
                     InvalidateRect(hwnd, &timer_rc, FALSE);
+                }
+            } else if wparam == TIMER_VOICE_ANIM {
+                let still_active = {
+                    let mut st = hub.state.lock().unwrap();
+                    if st.voice_active {
+                        const WEIGHTS: [f32; 5] = [0.62, 0.88, 1.0, 0.84, 0.58];
+                        let base = st.voice_level_target;
+                        for i in 0..5 {
+                            let target = (base * WEIGHTS[i]).clamp(0.06, 1.0);
+                            let cur = st.voice_level_bars[i];
+                            // Asymmetric damping: fast rise (+0.70), smooth decay (-0.38)
+                            let next = if target > cur {
+                                cur + (target - cur) * 0.70
+                            } else {
+                                cur + (target - cur) * 0.38
+                            };
+                            st.voice_level_bars[i] = next;
+                        }
+                        if let Some(until) = st.voice_settling_until {
+                            if Instant::now() >= until {
+                                st.voice_settling_until = None;
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if still_active {
+                    // The live level drives the waveform, rim and pilot together.
+                    InvalidateRect(hwnd, ptr::null(), FALSE);
+                } else {
+                    KillTimer(hwnd, TIMER_VOICE_ANIM);
                 }
             }
             0
         }
         WM_CTLCOLOREDIT => {
             let hdc = wparam as HDC;
-            SetTextColor(hdc, rgb(241, 245, 249));
-            SetBkColor(hdc, rgb(24, 30, 43));
-            hub.state.lock().unwrap().input_brush as LRESULT
+            SetTextColor(hdc, color(INK));
+            SetBkColor(hdc, color(PAPER));
+            hub.state.lock().unwrap().bg_brush as LRESULT
         }
+        WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             GetClientRect(hwnd, &mut rc);
-
-            let (
-                state_str,
-                btn_hover,
-                mic_hover,
-                set_hover,
-                voice_active,
-                task_started_at,
-                last_task_elapsed,
-                task_timer_outcome,
-                bg_br,
-                input_br,
-                font_bold,
-                font_small,
-                font_sym,
-            ) = {
-                let st = hub.state.lock().unwrap();
-                (
-                    st.status_state.clone(),
-                    st.btn_hover,
-                    st.mic_hover,
-                    st.set_hover,
-                    st.voice_active,
-                    st.task_started_at,
-                    st.last_task_elapsed,
-                    st.task_timer_outcome,
-                    st.bg_brush as HBRUSH,
-                    st.input_brush as HBRUSH,
-                    st.font_bold as HFONT,
-                    st.font_small as HFONT,
-                    st.font_sym as HFONT,
-                )
-            };
-
-            // Background
-            FillRect(hdc, &rc, bg_br);
-
-            // Input container rounded rect
-            let null_pen = GetStockObject(NULL_PEN);
-            let old_pen = SelectObject(hdc, null_pen);
-            let old_br = SelectObject(hdc, input_br);
-            RoundRect(hdc, 38, 7, 324, 39, 10, 10);
-            SelectObject(hdc, old_br);
-
-            // Status orb (left)
-            let orb_br = CreateSolidBrush(orb_color_for(&state_str));
-            SelectObject(hdc, orb_br);
-            Ellipse(hdc, 14, 17, 26, 29);
-            DeleteObject(orb_br);
-
-            // Task timer capsule
-            let (timer_label, timer_bg, timer_fg) = if let Some(started) = task_started_at {
-                (
-                    format_task_elapsed(started.elapsed()),
-                    rgb(30, 58, 138),
-                    rgb(191, 219, 254),
-                )
-            } else if let Some(elapsed) = last_task_elapsed {
-                let (bg, fg) = match task_timer_outcome {
-                    TaskTimerOutcome::Error => (rgb(69, 26, 30), rgb(252, 165, 165)),
-                    TaskTimerOutcome::Stopped => (rgb(38, 46, 61), rgb(203, 213, 225)),
-                    _ => (rgb(20, 48, 42), rgb(110, 231, 183)),
-                };
-                (format_task_elapsed(elapsed), bg, fg)
-            } else {
-                ("00:00".to_string(), rgb(24, 30, 43), rgb(100, 116, 139))
-            };
-            let timer_br = CreateSolidBrush(timer_bg);
-            SelectObject(hdc, timer_br);
-            RoundRect(
-                hdc,
-                TIMER_X,
-                TIMER_Y,
-                TIMER_X + TIMER_W,
-                TIMER_Y + TIMER_H,
-                10,
-                10,
-            );
-            DeleteObject(timer_br);
-
-            // Mic button
-            let mic_bg = if voice_active {
-                rgb(244, 63, 94)
-            } else if mic_hover {
-                rgb(51, 65, 85)
-            } else {
-                rgb(30, 41, 59)
-            };
-            let mic_br = CreateSolidBrush(mic_bg);
-            SelectObject(hdc, mic_br);
-            RoundRect(hdc, MIC_X, MIC_Y, MIC_X + MIC_W, MIC_Y + MIC_H, 10, 10);
-            DeleteObject(mic_br);
-
-            // Settings button
-            let set_bg = if set_hover {
-                rgb(51, 65, 85)
-            } else {
-                rgb(30, 41, 59)
-            };
-            let set_br = CreateSolidBrush(set_bg);
-            SelectObject(hdc, set_br);
-            RoundRect(hdc, SET_X, SET_Y, SET_X + SET_W, SET_Y + SET_H, 10, 10);
-            DeleteObject(set_br);
-
-            // Right Send/Stop button
-            let running = hub.bridge.is_running();
-            let btn_col = if running {
-                if btn_hover { rgb(248, 113, 113) } else { rgb(239, 68, 68) }
-            } else if btn_hover {
-                rgb(96, 165, 250)
-            } else {
-                rgb(59, 130, 246)
-            };
-            let btn_br = CreateSolidBrush(btn_col);
-            SelectObject(hdc, btn_br);
-            RoundRect(hdc, BTN_X, BTN_Y, BTN_X + BTN_W, BTN_Y + BTN_H, 10, 10);
-            DeleteObject(btn_br);
-            SelectObject(hdc, old_pen);
-
-            // Task timer text
-            let old_font = SelectObject(hdc, font_small);
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, timer_fg);
-            let mut trc = RECT {
-                left: TIMER_X,
-                top: TIMER_Y,
-                right: TIMER_X + TIMER_W,
-                bottom: TIMER_Y + TIMER_H,
-            };
-            let timer_w = to_wide(&timer_label);
-            DrawTextW(
-                hdc,
-                timer_w.as_ptr(),
-                (timer_w.len() - 1) as i32,
-                &mut trc,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-
-            // Mic glyph
-            SelectObject(hdc, font_sym);
-            SetTextColor(hdc, rgb(255, 255, 255));
-            let mut mrc = RECT {
-                left: MIC_X,
-                top: MIC_Y,
-                right: MIC_X + MIC_W,
-                bottom: MIC_Y + MIC_H,
-            };
-            let mic_glyph = to_wide("🎙");
-            DrawTextW(
-                hdc,
-                mic_glyph.as_ptr(),
-                (mic_glyph.len() - 1) as i32,
-                &mut mrc,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-
-            // Settings glyph
-            SetTextColor(hdc, rgb(226, 232, 240));
-            let mut src = RECT {
-                left: SET_X,
-                top: SET_Y,
-                right: SET_X + SET_W,
-                bottom: SET_Y + SET_H,
-            };
-            let set_glyph = to_wide("⚙");
-            DrawTextW(
-                hdc,
-                set_glyph.as_ptr(),
-                (set_glyph.len() - 1) as i32,
-                &mut src,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-
-            // Send/Stop glyph
-            SelectObject(hdc, font_bold);
-            SetTextColor(hdc, rgb(255, 255, 255));
-            let mut brc = RECT {
-                left: BTN_X,
-                top: BTN_Y,
-                right: BTN_X + BTN_W,
-                bottom: BTN_Y + BTN_H,
-            };
-            let glyph = to_wide(if running { "■" } else { "➤" });
-            DrawTextW(
-                hdc,
-                glyph.as_ptr(),
-                (glyph.len() - 1) as i32,
-                &mut brc,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-            SelectObject(hdc, old_font);
-
+            paint_pill(hdc, hub, rc);
             EndPaint(hwnd, &ps);
             0
         }
         WM_LBUTTONDOWN => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            if x >= MIC_X && x <= MIC_X + MIC_W && y >= MIC_Y && y <= MIC_Y + MIC_H {
+            if inside(area(PEN_X, 10, 36, 36), x, y) {
+                ink::edit(None);
+                return 0;
+            }
+            if inside(area(MIC_X, MIC_Y, MIC_W, MIC_H), x, y) {
                 let (voice_opt, tts_opt) = {
                     let st = hub.state.lock().unwrap();
                     (st.voice.clone(), st.tts.clone())
                 };
                 if let Some(v) = voice_opt {
-                    let want_open = !v.wants_or_is_listening() && v.mic_state() != MicState::Closing;
+                    let is_hold = v.config().activation == "hold";
+                    let want_open = is_hold || (!v.wants_or_is_listening() && v.mic_state() != MicState::Closing);
+                    if is_hold {
+                        hub.state.lock().unwrap().mic_ptt_held = true;
+                        SetCapture(hwnd);
+                    }
                     if want_open {
                         if let Some(t) = tts_opt.filter(|t| t.is_speaking()) {
                             // Barge-in: cancel TTS immediately, confirm silence, and let VoiceController
@@ -1159,16 +1256,20 @@ unsafe extern "system" fn pill_wnd_proc(
                             return 0;
                         }
                     }
-                    v.toggle();
+                    if is_hold {
+                        v.set_listening(true);
+                    } else {
+                        v.toggle();
+                    }
                 }
                 InvalidateRect(hwnd, ptr::null(), FALSE);
                 return 0;
             }
-            if x >= SET_X && x <= SET_X + SET_W && y >= SET_Y && y <= SET_Y + SET_H {
+            if inside(area(SET_X, SET_Y, SET_W, SET_H), x, y) {
                 open_settings_window(hub);
                 return 0;
             }
-            if x >= BTN_X && x <= BTN_X + BTN_W && y >= BTN_Y && y <= BTN_Y + BTN_H {
+            if inside(area(BTN_X, BTN_Y, BTN_W, BTN_H), x, y) {
                 if hub.bridge.is_running() {
                     if let Some(t) = hub.state.lock().unwrap().tts.clone() {
                         t.cancel();
@@ -1197,7 +1298,7 @@ unsafe extern "system" fn pill_wnd_proc(
         WM_MOUSEMOVE => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            let (dragging, ox, oy, prev_btn, prev_mic, prev_set) = {
+            let (dragging, ox, oy, prev_btn, prev_mic, prev_set, prev_pilot, prev_pen) = {
                 let st = hub.state.lock().unwrap();
                 (
                     st.dragging,
@@ -1206,6 +1307,8 @@ unsafe extern "system" fn pill_wnd_proc(
                     st.btn_hover,
                     st.mic_hover,
                     st.set_hover,
+                    st.pilot_hover,
+                    st.pen_hover,
                 )
             };
             if dragging {
@@ -1229,38 +1332,78 @@ unsafe extern "system" fn pill_wnd_proc(
                 }
                 return 0;
             }
-            let hover_btn = x >= BTN_X && x <= BTN_X + BTN_W && y >= BTN_Y && y <= BTN_Y + BTN_H;
-            let hover_mic = x >= MIC_X && x <= MIC_X + MIC_W && y >= MIC_Y && y <= MIC_Y + MIC_H;
-            let hover_set = x >= SET_X && x <= SET_X + SET_W && y >= SET_Y && y <= SET_Y + SET_H;
-            if hover_btn != prev_btn || hover_mic != prev_mic || hover_set != prev_set {
+            let hover_btn = inside(area(BTN_X, BTN_Y, BTN_W, BTN_H), x, y);
+            let hover_mic = inside(area(MIC_X, MIC_Y, MIC_W, MIC_H), x, y);
+            let hover_set = inside(area(SET_X, SET_Y, SET_W, SET_H), x, y);
+            let hover_pilot = x < px(58);
+            let hover_pen = inside(area(PEN_X, 10, 36, 36), x, y);
+            if hover_pen != prev_pen || hover_btn != prev_btn || hover_mic != prev_mic || hover_set != prev_set || hover_pilot != prev_pilot {
+                track_leave(hwnd);
                 let mut st = hub.state.lock().unwrap();
                 st.btn_hover = hover_btn;
                 st.mic_hover = hover_mic;
                 st.set_hover = hover_set;
-                InvalidateRect(hwnd, ptr::null(), FALSE);
+                st.pilot_hover = hover_pilot;
+                st.pen_hover = hover_pen;
+                let edit = st.edit_hwnd as HWND;
+                drop(st);
+                if hover_pen != prev_pen && !edit.is_null() {
+                    InvalidateRect(edit, ptr::null(), TRUE);
+                }
+                update_motion(hwnd, hub);
             }
             0
         }
+        WM_MOUSELEAVE => {
+            let mut st = hub.state.lock().unwrap();
+            st.btn_hover = false;
+            st.mic_hover = false;
+            st.set_hover = false;
+            st.pilot_hover = false;
+            let edit = st.edit_hwnd as HWND;
+            let left_pen = st.pen_hover;
+            st.pen_hover = false;
+            drop(st);
+            if left_pen && !edit.is_null() {
+                InvalidateRect(edit, ptr::null(), TRUE);
+            }
+            update_motion(hwnd, hub);
+            0
+        }
         WM_LBUTTONUP => {
-            let was = {
+            let (was_drag, ptt_voice) = {
                 let mut st = hub.state.lock().unwrap();
                 let d = st.dragging;
                 st.dragging = false;
-                d
+                let ptt = if st.mic_ptt_held {
+                    st.mic_ptt_held = false;
+                    st.voice.clone()
+                } else {
+                    None
+                };
+                (d, ptt)
             };
-            if was {
+            if was_drag || ptt_voice.is_some() {
                 ReleaseCapture();
+            }
+            if let Some(v) = ptt_voice {
+                v.stop_and_flush_mic();
+                InvalidateRect(hwnd, ptr::null(), FALSE);
             }
             0
         }
         WM_LBUTTONDBLCLK => {
             let x = (lparam & 0xFFFF) as i16 as i32;
-            if x < 38 {
+            if x < px(56) {
                 open_settings_window(hub);
             }
             0
         }
         WM_RBUTTONUP => {
+            if ink::visible() && inside(area(PEN_X, 10, 36, 36), lparam as i16 as i32, (lparam >> 16) as i16 as i32) {
+                ink::hide();
+                return 0;
+            }
             open_context_menu(hwnd, hub);
             0
         }
@@ -1270,7 +1413,7 @@ unsafe extern "system" fn pill_wnd_proc(
             GetCursorPos(&mut pt);
             GetWindowRect(hwnd, &mut wr);
             let x = pt.x - wr.left;
-            if x >= MIC_X {
+            if x >= px(MIC_X) || (px(PEN_X)..px(PEN_X + 36)).contains(&x) {
                 SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND));
             } else {
                 SetCursor(LoadCursorW(ptr::null_mut(), IDC_ARROW));
@@ -1317,190 +1460,13 @@ unsafe extern "system" fn bubble_wnd_proc(
         None => return DefWindowProcW(hwnd, msg, wparam, lparam),
     };
     match msg {
+        WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             GetClientRect(hwnd, &mut rc);
-
-            let (
-                text,
-                kind,
-                font_ui,
-                font_small,
-                font_sym,
-                show_speak_btn,
-                tts_speaking,
-                scroll_y,
-                max_scroll,
-                content_h,
-            ) = {
-                let st = hub.state.lock().unwrap();
-                let show_btn = st.bubble_kind == "done" && st.last_speakable_turn.is_some();
-                (
-                    st.bubble_text.clone(),
-                    st.bubble_kind.clone(),
-                    st.font_ui as HFONT,
-                    st.font_small as HFONT,
-                    st.font_sym as HFONT,
-                    show_btn,
-                    st.tts_speaking,
-                    st.bubble_scroll_y,
-                    st.bubble_max_scroll,
-                    st.bubble_content_h,
-                )
-            };
-
-            let card_br = CreateSolidBrush(rgb(21, 26, 36));
-            FillRect(hdc, &rc, card_br);
-            DeleteObject(card_br);
-
-            SetBkMode(hdc, TRANSPARENT);
-            let text_col = if kind == "error" {
-                rgb(248, 113, 113)
-            } else if kind == "review" {
-                rgb(251, 191, 36)
-            } else if kind == "partial" {
-                rgb(148, 163, 184)
-            } else {
-                rgb(241, 245, 249)
-            };
-            SetTextColor(hdc, text_col);
-            let old = SelectObject(hdc, font_ui);
-            let is_review = kind == "review";
-            let view_top = 12;
-            let view_bottom = if is_review { rc.bottom - 40 } else { rc.bottom - 12 };
-            let view_right = if show_speak_btn { rc.right - 56 } else { rc.right - 30 };
-            let scroll_px = scroll_y.round() as i32;
-            let saved_dc = SaveDC(hdc);
-            IntersectClipRect(hdc, 14, view_top, view_right, view_bottom);
-            let mut trc = RECT {
-                left: 14,
-                top: view_top - scroll_px,
-                right: view_right,
-                bottom: view_top - scroll_px + content_h.max(view_bottom - view_top) + 24,
-            };
-            let wt = to_wide(&text);
-            DrawTextW(
-                hdc,
-                wt.as_ptr(),
-                (wt.len() - 1) as i32,
-                &mut trc,
-                DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
-            );
-            RestoreDC(hdc, saved_dc);
-
-            if max_scroll > 0 {
-                let track_top = 28;
-                let track_bottom = (view_bottom - 4).max(track_top + 16);
-                let track_h = track_bottom - track_top;
-                let track_rc = RECT {
-                    left: rc.right - 10,
-                    top: track_top,
-                    right: rc.right - 7,
-                    bottom: track_bottom,
-                };
-                let track_br = CreateSolidBrush(rgb(36, 45, 62));
-                FillRect(hdc, &track_rc, track_br);
-                DeleteObject(track_br);
-
-                let total_h = (content_h.max(1)) as f32;
-                let view_h = ((view_bottom - view_top).max(1)) as f32;
-                let thumb_h = ((view_h / total_h) * (track_h as f32)).clamp(18.0, track_h as f32) as i32;
-                let frac = (scroll_y / (max_scroll as f32)).clamp(0.0, 1.0);
-                let thumb_top = track_top + (((track_h - thumb_h) as f32) * frac).round() as i32;
-                let thumb_rc = RECT {
-                    left: rc.right - 10,
-                    top: thumb_top,
-                    right: rc.right - 7,
-                    bottom: thumb_top + thumb_h,
-                };
-                let thumb_br = CreateSolidBrush(rgb(56, 189, 248));
-                FillRect(hdc, &thumb_rc, thumb_br);
-                DeleteObject(thumb_br);
-            }
-
-            // Clickable confirm/cancel action bar for review bubbles
-            if is_review {
-                let send_rc = RECT {
-                    left: rc.right - 134,
-                    top: rc.bottom - 32,
-                    right: rc.right - 74,
-                    bottom: rc.bottom - 8,
-                };
-                let cancel_rc = RECT {
-                    left: rc.right - 68,
-                    top: rc.bottom - 32,
-                    right: rc.right - 12,
-                    bottom: rc.bottom - 8,
-                };
-                let send_br = CreateSolidBrush(rgb(16, 185, 129));
-                FillRect(hdc, &send_rc, send_br);
-                DeleteObject(send_br);
-                let cancel_br = CreateSolidBrush(rgb(51, 65, 85));
-                FillRect(hdc, &cancel_rc, cancel_br);
-                DeleteObject(cancel_br);
-
-                SelectObject(hdc, font_small);
-                SetTextColor(hdc, rgb(255, 255, 255));
-                let mut s_trc = send_rc;
-                let s_lbl = to_wide("发送");
-                DrawTextW(hdc, s_lbl.as_ptr(), (s_lbl.len() - 1) as i32, &mut s_trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-                SetTextColor(hdc, rgb(226, 232, 240));
-                let mut c_trc = cancel_rc;
-                let c_lbl = to_wide("取消");
-                DrawTextW(hdc, c_lbl.as_ptr(), (c_lbl.len() - 1) as i32, &mut c_trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-                SetTextColor(hdc, rgb(148, 163, 184));
-                let mut hint_rc = RECT {
-                    left: 14,
-                    top: rc.bottom - 30,
-                    right: rc.right - 142,
-                    bottom: rc.bottom - 8,
-                };
-                let hint_lbl = to_wide("可点「发送」或按 Enter 发出");
-                DrawTextW(hdc, hint_lbl.as_ptr(), (hint_lbl.len() - 1) as i32, &mut hint_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            }
-
-            // Optional speak/stop button on completed reply bubbles
-            if show_speak_btn {
-                SelectObject(hdc, font_sym);
-                SetTextColor(hdc, if tts_speaking { rgb(251, 191, 36) } else { rgb(148, 163, 184) });
-                let mut src = RECT {
-                    left: rc.right - 52,
-                    top: 4,
-                    right: rc.right - 28,
-                    bottom: 26,
-                };
-                let sp_glyph = to_wide(if tts_speaking { "⏹" } else { "🔊" });
-                DrawTextW(
-                    hdc,
-                    sp_glyph.as_ptr(),
-                    (sp_glyph.len() - 1) as i32,
-                    &mut src,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-            }
-
-            // Top-right close glyph
-            SelectObject(hdc, font_small);
-            SetTextColor(hdc, rgb(148, 163, 184));
-            let mut crc = RECT {
-                left: rc.right - 26,
-                top: 6,
-                right: rc.right - 6,
-                bottom: 24,
-            };
-            let x_str = to_wide("×");
-            DrawTextW(
-                hdc,
-                x_str.as_ptr(),
-                1,
-                &mut crc,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-            SelectObject(hdc, old);
+            paint_bubble(hdc, hub, rc);
             EndPaint(hwnd, &ps);
             0
         }
@@ -1520,7 +1486,7 @@ unsafe extern "system" fn bubble_wnd_proc(
                     st.edit_hwnd as HWND,
                 )
             };
-            if is_done && last_opt.is_some() && x >= rc.right - 52 && x <= rc.right - 28 && y >= 2 && y <= 28 {
+            if is_done && last_opt.is_some() && inside(speak_area(rc), x, y) {
                 if let Some(t) = tts_opt {
                     if tts_speaking {
                         t.cancel();
@@ -1530,14 +1496,15 @@ unsafe extern "system" fn bubble_wnd_proc(
                 }
                 return 0;
             }
-            if is_review && y >= rc.bottom - 34 && y <= rc.bottom - 6 {
-                if x >= rc.right - 134 && x <= rc.right - 74 {
+            if is_review {
+                let (send, cancel) = review_buttons(rc);
+                if inside(send, x, y) {
                     // Send button
                     submit_from_edit(hub);
                     ShowWindow(hwnd, SW_HIDE);
                     return 0;
                 }
-                if x >= rc.right - 68 && x <= rc.right - 12 {
+                if inside(cancel, x, y) {
                     // Cancel button
                     hub.state.lock().unwrap().pending_review_text = None;
                     if !edit_hwnd.is_null() {
@@ -1588,7 +1555,7 @@ unsafe extern "system" fn bubble_wnd_proc(
                 if st.bubble_max_scroll > 0 {
                     st.bubble_auto_scroll = false;
                     let prev = st.bubble_scroll_y;
-                    let next = (prev - (delta as f32 / 120.0) * 36.0)
+                    let next = (prev - (delta as f32 / 120.0) * px(36) as f32)
                         .clamp(0.0, st.bubble_max_scroll as f32);
                     st.bubble_scroll_y = next;
                     (next - prev).abs() > 0.05
@@ -1624,18 +1591,17 @@ unsafe fn open_settings_window(hub: &UiHub) {
         hInstance: hinst,
         hIcon: ptr::null_mut(),
         hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
-        hbrBackground: CreateSolidBrush(rgb(15, 18, 25)),
+        hbrBackground: ptr::null_mut(),
         lpszMenuName: ptr::null(),
         lpszClassName: cls.as_ptr(),
         hIconSm: ptr::null_mut(),
     };
     RegisterClassExW(&wc);
 
-    let title = to_wide("DeskPilot 设置（Rust 原生引擎）");
+    let title = to_wide("DeskPilot 设置");
     let mut work = RECT::default();
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as *mut _, 0);
-    let sw = 420;
-    let sh = 426;
+    let (sw, sh) = dialog_size(488, 558);
     let sx = work.left + (work.right - work.left - sw) / 2;
     let sy = work.top + (work.bottom - work.top - sh) / 2;
 
@@ -1643,7 +1609,7 @@ unsafe fn open_settings_window(hub: &UiHub) {
         WS_EX_TOPMOST,
         cls.as_ptr(),
         title.as_ptr(),
-        WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN,
         sx,
         sy,
         sw,
@@ -1657,7 +1623,7 @@ unsafe fn open_settings_window(hub: &UiHub) {
         return;
     }
     hub.state.lock().unwrap().settings_hwnd = hwnd as isize;
-    style_win11_dark(hwnd, rgb(59, 130, 246));
+    style_window(hwnd, color(LINE), true);
 
     let cfg = hub.bridge.config();
     let font = hub.state.lock().unwrap().font_ui as HFONT;
@@ -1670,37 +1636,37 @@ unsafe fn open_settings_window(hub: &UiHub) {
         let w = to_wide(text);
         let h = CreateWindowExW(
             0, static_cls.as_ptr(), w.as_ptr(), WS_CHILD | WS_VISIBLE,
-            18, y, 100, 24, hwnd, ptr::null_mut(), hinst, ptr::null_mut(),
+            px(24), px(y), px(98), px(23), hwnd, ptr::null_mut(), hinst, ptr::null_mut(),
         );
         SendMessageW(h, WM_SETFONT, font as WPARAM, 1);
     };
 
-    mk_label("供应商：", 20);
+    mk_label("供应商", 66);
     let h_provider = CreateWindowExW(
         0, combo_cls.as_ptr(), ptr::null(),
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_HASSTRINGS,
-        120, 18, 265, 180, hwnd, SET_ID_PROVIDER as HMENU, hinst, ptr::null_mut(),
+        px(124), px(62), px(250), px(180), hwnd, SET_ID_PROVIDER as HMENU, hinst, ptr::null_mut(),
     );
     SendMessageW(h_provider, WM_SETFONT, font as WPARAM, 1);
-    let mut providers = vec![FOLLOW_CODEX_LABEL.to_string()];
-    providers.extend(crate::codex_bridge::codex_configured_providers());
-    let mut prov_idx: usize = 0;
-    for (i, p) in providers.iter().enumerate() {
-        let wp = to_wide(p);
-        SendMessageW(h_provider, CB_ADDSTRING, 0, wp.as_ptr() as LPARAM);
-        if !cfg.model_provider.trim().is_empty() && cfg.model_provider.eq_ignore_ascii_case(p) {
-            prov_idx = i;
-        }
-    }
-    SendMessageW(h_provider, CB_SETCURSEL, prov_idx, 0);
+    style_combo(h_provider, font);
+    populate_settings_provider_combo(h_provider, &cfg.model_provider);
 
-    mk_label("模型名称：", 60);
+    let mgr_lbl = to_wide("管理");
+    let h_mgr_prov = CreateWindowExW(
+        0, btn_cls.as_ptr(), mgr_lbl.as_ptr(),
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        px(382), px(59), px(82), px(32), hwnd, SET_ID_MANAGE_PROVIDERS as HMENU, hinst, ptr::null_mut(),
+    );
+    SendMessageW(h_mgr_prov, WM_SETFONT, font as WPARAM, 1);
+
+    mk_label("模型名称", 108);
     let h_model = CreateWindowExW(
         0, combo_cls.as_ptr(), ptr::null(),
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWN | CBS_HASSTRINGS,
-        120, 58, 265, 220, hwnd, SET_ID_MODEL as HMENU, hinst, ptr::null_mut(),
+        px(124), px(104), px(340), px(220), hwnd, SET_ID_MODEL as HMENU, hinst, ptr::null_mut(),
     );
     SendMessageW(h_model, WM_SETFONT, font as WPARAM, 1);
+    style_combo(h_model, font);
     let mut models = vec![FOLLOW_CODEX_LABEL.to_string()];
     models.extend(hub.bridge.available_models());
     let mut model_idx: Option<usize> = if cfg.model.trim().is_empty() { Some(0) } else { None };
@@ -1718,13 +1684,14 @@ unsafe fn open_settings_window(hub: &UiHub) {
         SetWindowTextW(h_model, wm.as_ptr());
     }
 
-    mk_label("思考挡位：", 100);
+    mk_label("思考档位", 150);
     let h_effort = CreateWindowExW(
         0, combo_cls.as_ptr(), ptr::null(),
         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_HASSTRINGS,
-        120, 98, 265, 180, hwnd, SET_ID_EFFORT as HMENU, hinst, ptr::null_mut(),
+        px(124), px(146), px(340), px(180), hwnd, SET_ID_EFFORT as HMENU, hinst, ptr::null_mut(),
     );
     SendMessageW(h_effort, WM_SETFONT, font as WPARAM, 1);
+    style_combo(h_effort, font);
     let efforts = ["auto", "low", "medium", "high", "xhigh", "max", "ultra"];
     let mut sel_idx: usize = 0;
     for (i, e) in efforts.iter().enumerate() {
@@ -1736,64 +1703,65 @@ unsafe fn open_settings_window(hub: &UiHub) {
     }
     SendMessageW(h_effort, CB_SETCURSEL, sel_idx, 0);
 
-    mk_label("工作目录：", 140);
+    mk_label("工作目录", 193);
     let w_txt = to_wide(&cfg.workdir);
     let h_work = CreateWindowExW(
         0, edit_cls.as_ptr(), w_txt.as_ptr(),
-        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
-        120, 138, 265, 26, hwnd, SET_ID_WORKDIR as HMENU, hinst, ptr::null_mut(),
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+        px(133), px(193), px(322), px(22), hwnd, SET_ID_WORKDIR as HMENU, hinst, ptr::null_mut(),
     );
     SendMessageW(h_work, WM_SETFONT, font as WPARAM, 1);
 
     let save_lbl = to_wide("保存并应用");
     let h_save = CreateWindowExW(
         0, btn_cls.as_ptr(), save_lbl.as_ptr(),
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        285, 195, 100, 32, hwnd, SET_ID_SAVE as HMENU, hinst, ptr::null_mut(),
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        px(346), px(508), px(118), px(34), hwnd, SET_ID_SAVE as HMENU, hinst, ptr::null_mut(),
     );
     SendMessageW(h_save, WM_SETFONT, font as WPARAM, 1);
 
     let reset_lbl = to_wide("重置常驻会话");
     let h_reset = CreateWindowExW(
         0, btn_cls.as_ptr(), reset_lbl.as_ptr(),
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        160, 195, 115, 32, hwnd, SET_ID_RESET as HMENU, hinst, ptr::null_mut(),
+        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        px(24), px(508), px(128), px(34), hwnd, SET_ID_RESET as HMENU, hinst, ptr::null_mut(),
     );
     SendMessageW(h_reset, WM_SETFONT, font as WPARAM, 1);
 
     let (v_prof, v_state_lbl) = {
         let st = hub.state.lock().unwrap();
         match &st.voice {
-            Some(v) => (v.config().profile, format!("{:?}/{:?}", v.model_state(), v.mic_state())),
+            Some(v) => (v.active_profile(), format!("{:?}/{:?}", v.model_state(), v.mic_state())),
             None => ("未启用".into(), "-".into()),
         }
     };
-    mk_label("语音模型：", 244);
+    mk_label("语音模型", 293);
     let vinfo = to_wide(&format!("{} ({})", v_prof, v_state_lbl));
     let h_vinfo = CreateWindowExW(
         0, static_cls.as_ptr(), vinfo.as_ptr(), WS_CHILD | WS_VISIBLE,
-        120, 244, 265, 22, hwnd, ptr::null_mut(), hinst, ptr::null_mut(),
+        px(124), px(293), px(340), px(23), hwnd, ptr::null_mut(), hinst, ptr::null_mut(),
     );
     SendMessageW(h_vinfo, WM_SETFONT, font as WPARAM, 1);
 
     for (id, x, w, label) in [
-        (SET_ID_VOICE_06B, 18, 86, "0.6B"),
-        (SET_ID_VOICE_17B, 112, 86, "1.7B"),
-        (SET_ID_VOICE_RETRY, 206, 86, "重试加载"),
-        (SET_ID_VOICE_UNLOAD, 300, 86, "释放模型"),
+        (SET_ID_VOICE_SV, 24, 82, "极速 SV"),
+        (SET_ID_VOICE_06B, 114, 66, "0.6B"),
+        (SET_ID_VOICE_17B, 188, 66, "1.7B"),
+        (SET_ID_VOICE_RETRY, 262, 97, "重试加载"),
+        (SET_ID_VOICE_UNLOAD, 367, 97, "释放模型"),
     ] {
         let wl = to_wide(label);
         let hb = CreateWindowExW(
             0, btn_cls.as_ptr(), wl.as_ptr(),
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            x, 280, w, 30, hwnd, id as HMENU, hinst, ptr::null_mut(),
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            px(x), px(322), px(w), px(32), hwnd, id as HMENU, hinst, ptr::null_mut(),
         );
         SendMessageW(hb, WM_SETFONT, font as WPARAM, 1);
     }
 
     let tts_cfg = current_tts_config(hub);
     let tts_sp = hub.state.lock().unwrap().tts_speaking;
-    mk_label(if tts_cfg.backend == "mimo" { "云端播报：" } else { "本地播报：" }, 322);
+    mk_label(if tts_cfg.backend == "mimo" { "云端播报" } else { "本地播报" }, 375);
     let mode_zh = match tts_cfg.mode.as_str() {
         "auto" => "实时播报",
         "short_feedback" => "短反馈",
@@ -1809,7 +1777,7 @@ unsafe fn open_settings_window(hub: &UiHub) {
     let tinfo = to_wide(&tts_status);
     let h_tinfo = CreateWindowExW(
         0, static_cls.as_ptr(), tinfo.as_ptr(), WS_CHILD | WS_VISIBLE,
-        120, 322, 265, 22, hwnd, ptr::null_mut(), hinst, ptr::null_mut(),
+        px(124), px(375), px(340), px(23), hwnd, ptr::null_mut(), hinst, ptr::null_mut(),
     );
     SendMessageW(h_tinfo, WM_SETFONT, font as WPARAM, 1);
 
@@ -1819,18 +1787,20 @@ unsafe fn open_settings_window(hub: &UiHub) {
         _ => "切到实时播报",
     };
     for (id, x, w, label) in [
-        (SET_ID_TTS_TOGGLE, 18, 118, if tts_cfg.enabled { "关闭播报" } else { "开启播报" }),
-        (SET_ID_TTS_MODE, 146, 118, next_mode_lbl),
-        (SET_ID_TTS_STOP, 274, 112, "停止朗读"),
+        (SET_ID_TTS_TOGGLE, 24, 136, if tts_cfg.enabled { "关闭播报" } else { "开启播报" }),
+        (SET_ID_TTS_MODE, 168, 152, next_mode_lbl),
+        (SET_ID_TTS_STOP, 328, 136, "停止朗读"),
     ] {
         let wl = to_wide(label);
         let hb = CreateWindowExW(
             0, btn_cls.as_ptr(), wl.as_ptr(),
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            x, 352, w, 30, hwnd, id as HMENU, hinst, ptr::null_mut(),
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            px(x), px(404), px(w), px(32), hwnd, id as HMENU, hinst, ptr::null_mut(),
         );
         SendMessageW(hb, WM_SETFONT, font as WPARAM, 1);
     }
+    mk_label("讲解音色", 454);
+    timbre::controls(hwnd, hinst, font, &tts_cfg);
 }
 
 unsafe extern "system" fn settings_wnd_proc(
@@ -1844,15 +1814,48 @@ unsafe extern "system" fn settings_wnd_proc(
         None => return DefWindowProcW(hwnd, msg, wparam, lparam),
     };
     match msg {
-        WM_CTLCOLORSTATIC => {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => dialog_paint(hwnd, hub, false),
+        WM_TIMER if wparam == timbre::TIMER => {
+            timbre::poll(hwnd, hub);
+            0
+        }
+        WM_DRAWITEM => paint_button(hub, lparam),
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
             let hdc = wparam as HDC;
-            SetTextColor(hdc, rgb(241, 245, 249));
-            SetBkColor(hdc, rgb(15, 18, 25));
+            SetTextColor(hdc, color(INK));
+            SetBkColor(hdc, color(PAPER));
             hub.state.lock().unwrap().bg_brush as LRESULT
         }
         WM_COMMAND => {
             let id = wparam & 0xFFFF;
+            if timbre::command(hwnd, hub, id, wparam >> 16) {
+                return 0;
+            }
+            if id == SET_ID_MANAGE_PROVIDERS {
+                let h_provider = GetDlgItem(hwnd, SET_ID_PROVIDER as i32);
+                let mut current_sel: Option<String> = None;
+                if !h_provider.is_null() {
+                    let sel = SendMessageW(h_provider, CB_GETCURSEL, 0, 0);
+                    if sel >= 0 {
+                        let len = SendMessageW(h_provider, CB_GETLBTEXTLEN, sel as WPARAM, 0);
+                        if len > 0 {
+                            let mut buf = vec![0u16; (len + 1) as usize];
+                            SendMessageW(h_provider, CB_GETLBTEXT, sel as WPARAM, buf.as_mut_ptr() as LPARAM);
+                            let val = from_wide(&buf);
+                            if val != FOLLOW_CODEX_LABEL && !val.trim().is_empty() {
+                                current_sel = Some(val);
+                            }
+                        }
+                    }
+                }
+                open_provider_manager_window(hub, current_sel.as_deref());
+                return 0;
+            }
             if id == SET_ID_SAVE {
+                if !timbre::apply(hwnd, hub) {
+                    return 0;
+                }
                 let mut cfg = hub.bridge.config();
                 let h_provider = GetDlgItem(hwnd, SET_ID_PROVIDER as i32);
                 let h_model = GetDlgItem(hwnd, SET_ID_MODEL as i32);
@@ -1924,9 +1927,10 @@ unsafe extern "system" fn settings_wnd_proc(
                 DestroyWindow(hwnd);
                 return 0;
             }
-            if id == SET_ID_VOICE_06B || id == SET_ID_VOICE_17B || id == SET_ID_VOICE_RETRY || id == SET_ID_VOICE_UNLOAD {
+            if id == SET_ID_VOICE_SV || id == SET_ID_VOICE_06B || id == SET_ID_VOICE_17B || id == SET_ID_VOICE_RETRY || id == SET_ID_VOICE_UNLOAD {
                 if let Some(v) = hub.state.lock().unwrap().voice.clone() {
                     match id {
+                        SET_ID_VOICE_SV => v.switch_model("sensevoice"),
                         SET_ID_VOICE_06B => v.switch_model("qwen-0.6b"),
                         SET_ID_VOICE_17B => v.switch_model("qwen-1.7b"),
                         SET_ID_VOICE_RETRY => v.retry(),
@@ -1940,7 +1944,560 @@ unsafe extern "system" fn settings_wnd_proc(
             0
         }
         WM_DESTROY => {
+            timbre::stop(hwnd, hub);
             hub.state.lock().unwrap().settings_hwnd = 0;
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn populate_settings_provider_combo(h_provider: HWND, selected: &str) {
+    if h_provider.is_null() {
+        return;
+    }
+    SendMessageW(h_provider, CB_RESETCONTENT, 0, 0);
+    let mut providers = vec![FOLLOW_CODEX_LABEL.to_string()];
+    providers.extend(crate::codex_bridge::codex_configured_providers());
+    let mut prov_idx: usize = 0;
+    for (i, p) in providers.iter().enumerate() {
+        let wp = to_wide(p);
+        SendMessageW(h_provider, CB_ADDSTRING, 0, wp.as_ptr() as LPARAM);
+        if !selected.trim().is_empty() && selected.trim().eq_ignore_ascii_case(p) {
+            prov_idx = i;
+        }
+    }
+    SendMessageW(h_provider, CB_SETCURSEL, prov_idx, 0);
+}
+
+unsafe fn refresh_settings_provider_combo(hub: &UiHub, select_provider: Option<&str>) {
+    let settings_hwnd = hub.state.lock().unwrap().settings_hwnd as HWND;
+    if settings_hwnd.is_null() || IsWindow(settings_hwnd) == 0 {
+        return;
+    }
+    let h_provider = GetDlgItem(settings_hwnd, SET_ID_PROVIDER as i32);
+    if h_provider.is_null() {
+        return;
+    }
+    let target = match select_provider {
+        Some(s) => s.to_string(),
+        None => hub.bridge.config().model_provider,
+    };
+    populate_settings_provider_combo(h_provider, &target);
+}
+
+unsafe fn combo_selected_text(h_combo: HWND) -> Option<String> {
+    if h_combo.is_null() {
+        return None;
+    }
+    let sel = SendMessageW(h_combo, CB_GETCURSEL, 0, 0);
+    if sel < 0 {
+        return None;
+    }
+    let len = SendMessageW(h_combo, CB_GETLBTEXTLEN, sel as WPARAM, 0);
+    if len <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (len + 1) as usize];
+    SendMessageW(h_combo, CB_GETLBTEXT, sel as WPARAM, buf.as_mut_ptr() as LPARAM);
+    Some(from_wide(&buf))
+}
+
+unsafe fn set_ctrl_text(hwnd: HWND, id: usize, text: &str) {
+    let h = GetDlgItem(hwnd, id as i32);
+    if !h.is_null() {
+        let w = to_wide(text);
+        SetWindowTextW(h, w.as_ptr());
+    }
+}
+
+unsafe fn sync_provider_auth_controls(hwnd: HWND) {
+    let h_mode = GetDlgItem(hwnd, PROV_ID_AUTH_MODE as i32);
+    let h_val = GetDlgItem(hwnd, PROV_ID_AUTH_VAL as i32);
+    if h_mode.is_null() || h_val.is_null() {
+        return;
+    }
+    let mode_idx = SendMessageW(h_mode, CB_GETCURSEL, 0, 0);
+    match mode_idx {
+        0 => {
+            set_ctrl_text(hwnd, PROV_ID_AUTH_LBL, "API Key");
+            EnableWindow(h_val, TRUE);
+        }
+        1 => {
+            set_ctrl_text(hwnd, PROV_ID_AUTH_LBL, "环境变量名");
+            EnableWindow(h_val, TRUE);
+        }
+        _ => {
+            set_ctrl_text(hwnd, PROV_ID_AUTH_LBL, "认证值");
+            set_ctrl_text(hwnd, PROV_ID_AUTH_VAL, "");
+            EnableWindow(h_val, FALSE);
+        }
+    }
+}
+
+unsafe fn fill_provider_form(hwnd: HWND, provider_id: Option<&str>) {
+    let h_wire = GetDlgItem(hwnd, PROV_ID_WIRE as i32);
+    let h_auth = GetDlgItem(hwnd, PROV_ID_AUTH_MODE as i32);
+    if let Some(pid) = provider_id {
+        if let Some(spec) = crate::codex_bridge::read_codex_provider(pid) {
+            set_ctrl_text(hwnd, PROV_ID_ID, &spec.id);
+            set_ctrl_text(hwnd, PROV_ID_NAME, &spec.name);
+            set_ctrl_text(hwnd, PROV_ID_URL, &spec.base_url);
+            if !h_wire.is_null() {
+                let wire_idx = if spec.wire_api.eq_ignore_ascii_case("chat") { 1 } else { 0 };
+                SendMessageW(h_wire, CB_SETCURSEL, wire_idx, 0);
+            }
+            if !h_auth.is_null() {
+                if !spec.bearer_token.trim().is_empty() {
+                    SendMessageW(h_auth, CB_SETCURSEL, 0, 0);
+                    sync_provider_auth_controls(hwnd);
+                    set_ctrl_text(hwnd, PROV_ID_AUTH_VAL, &spec.bearer_token);
+                } else if !spec.env_key.trim().is_empty() {
+                    SendMessageW(h_auth, CB_SETCURSEL, 1, 0);
+                    sync_provider_auth_controls(hwnd);
+                    set_ctrl_text(hwnd, PROV_ID_AUTH_VAL, &spec.env_key);
+                } else {
+                    SendMessageW(h_auth, CB_SETCURSEL, 2, 0);
+                    sync_provider_auth_controls(hwnd);
+                }
+            }
+            set_ctrl_text(hwnd, PROV_ID_STATUS, &format!("正在编辑 [model_providers.{}]", spec.id));
+            return;
+        }
+    }
+    set_ctrl_text(hwnd, PROV_ID_ID, "");
+    set_ctrl_text(hwnd, PROV_ID_NAME, "");
+    set_ctrl_text(hwnd, PROV_ID_URL, "https://");
+    if !h_wire.is_null() {
+        SendMessageW(h_wire, CB_SETCURSEL, 0, 0);
+    }
+    if !h_auth.is_null() {
+        SendMessageW(h_auth, CB_SETCURSEL, 0, 0);
+    }
+    sync_provider_auth_controls(hwnd);
+    set_ctrl_text(hwnd, PROV_ID_AUTH_VAL, "");
+    set_ctrl_text(hwnd, PROV_ID_STATUS, "填写后点击“保存并选中”，自动写入 ~/.codex/config.toml");
+}
+
+unsafe fn populate_existing_providers_combo(hwnd: HWND, select_id: Option<&str>) {
+    let h_existing = GetDlgItem(hwnd, PROV_ID_EXISTING as i32);
+    if h_existing.is_null() {
+        return;
+    }
+    SendMessageW(h_existing, CB_RESETCONTENT, 0, 0);
+    let w_new = to_wide(NEW_PROVIDER_LABEL);
+    SendMessageW(h_existing, CB_ADDSTRING, 0, w_new.as_ptr() as LPARAM);
+    let custom = crate::codex_bridge::codex_custom_providers();
+    let mut sel_idx: usize = 0;
+    for (i, p) in custom.iter().enumerate() {
+        let wp = to_wide(p);
+        SendMessageW(h_existing, CB_ADDSTRING, 0, wp.as_ptr() as LPARAM);
+        if let Some(target) = select_id {
+            if target.eq_ignore_ascii_case(p) {
+                sel_idx = i + 1;
+            }
+        }
+    }
+    SendMessageW(h_existing, CB_SETCURSEL, sel_idx, 0);
+    if sel_idx == 0 {
+        fill_provider_form(hwnd, None);
+    } else {
+        fill_provider_form(hwnd, custom.get(sel_idx - 1).map(|s| s.as_str()));
+    }
+}
+
+unsafe fn open_provider_manager_window(hub: &UiHub, preselect: Option<&str>) {
+    let existing = hub.state.lock().unwrap().provider_mgr_hwnd as HWND;
+    if !existing.is_null() && IsWindow(existing) != 0 {
+        populate_existing_providers_combo(existing, preselect);
+        SetForegroundWindow(existing);
+        return;
+    }
+    let hinst = GetModuleHandleW(ptr::null());
+    let cls = to_wide("DeskPilotProviderMgrWnd");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as UINT,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(provider_mgr_wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: ptr::null_mut(),
+        hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+        hbrBackground: ptr::null_mut(),
+        lpszMenuName: ptr::null(),
+        lpszClassName: cls.as_ptr(),
+        hIconSm: ptr::null_mut(),
+    };
+    RegisterClassExW(&wc);
+
+    let title = to_wide("供应商管理");
+    let mut work = RECT::default();
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as *mut _, 0);
+    let (sw, sh) = dialog_size(528, 472);
+    let sx = work.left + (work.right - work.left - sw) / 2;
+    let sy = work.top + (work.bottom - work.top - sh) / 2;
+
+    let hwnd = CreateWindowExW(
+        WS_EX_TOPMOST,
+        cls.as_ptr(),
+        title.as_ptr(),
+        WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN,
+        sx,
+        sy,
+        sw,
+        sh,
+        ptr::null_mut(),
+        ptr::null_mut(),
+        hinst,
+        ptr::null_mut(),
+    );
+    if hwnd.is_null() {
+        return;
+    }
+    hub.state.lock().unwrap().provider_mgr_hwnd = hwnd as isize;
+    style_window(hwnd, color(LINE), true);
+
+    let font = hub.state.lock().unwrap().font_ui as HFONT;
+    let static_cls = to_wide("STATIC");
+    let edit_cls = to_wide("EDIT");
+    let combo_cls = to_wide("COMBOBOX");
+    let btn_cls = to_wide("BUTTON");
+
+    let mk_label = |text: &str, y: i32, id: usize| {
+        let w = to_wide(text);
+        let h = CreateWindowExW(
+            0,
+            static_cls.as_ptr(),
+            w.as_ptr(),
+            WS_CHILD | WS_VISIBLE,
+            px(24),
+            px(y),
+            px(98),
+            px(23),
+            hwnd,
+            id as HMENU,
+            hinst,
+            ptr::null_mut(),
+        );
+        SendMessageW(h, WM_SETFONT, font as WPARAM, 1);
+    };
+
+    mk_label("已有供应商", 66, 0);
+    let h_existing = CreateWindowExW(
+        0,
+        combo_cls.as_ptr(),
+        ptr::null(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_HASSTRINGS,
+        px(124),
+        px(62),
+        px(380),
+        px(200),
+        hwnd,
+        PROV_ID_EXISTING as HMENU,
+        hinst,
+        ptr::null_mut(),
+    );
+    SendMessageW(h_existing, WM_SETFONT, font as WPARAM, 1);
+    style_combo(h_existing, font);
+
+    mk_label("供应商 ID", 108, 0);
+    let h_id = CreateWindowExW(
+        0,
+        edit_cls.as_ptr(),
+        ptr::null(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        px(133),
+        px(109),
+        px(362),
+        px(22),
+        hwnd,
+        PROV_ID_ID as HMENU,
+        hinst,
+        ptr::null_mut(),
+    );
+    SendMessageW(h_id, WM_SETFONT, font as WPARAM, 1);
+
+    mk_label("显示名称", 150, 0);
+    let h_name = CreateWindowExW(
+        0,
+        edit_cls.as_ptr(),
+        ptr::null(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        px(133),
+        px(151),
+        px(362),
+        px(22),
+        hwnd,
+        PROV_ID_NAME as HMENU,
+        hinst,
+        ptr::null_mut(),
+    );
+    SendMessageW(h_name, WM_SETFONT, font as WPARAM, 1);
+
+    mk_label("Base URL", 192, 0);
+    let h_url = CreateWindowExW(
+        0,
+        edit_cls.as_ptr(),
+        ptr::null(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        px(133),
+        px(193),
+        px(362),
+        px(22),
+        hwnd,
+        PROV_ID_URL as HMENU,
+        hinst,
+        ptr::null_mut(),
+    );
+    SendMessageW(h_url, WM_SETFONT, font as WPARAM, 1);
+
+    mk_label("接口协议", 234, 0);
+    let h_wire = CreateWindowExW(
+        0,
+        combo_cls.as_ptr(),
+        ptr::null(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_HASSTRINGS,
+        px(124),
+        px(230),
+        px(380),
+        px(140),
+        hwnd,
+        PROV_ID_WIRE as HMENU,
+        hinst,
+        ptr::null_mut(),
+    );
+    SendMessageW(h_wire, WM_SETFONT, font as WPARAM, 1);
+    style_combo(h_wire, font);
+    for w_opt in ["responses (OpenAI Responses API)", "chat (Chat Completions)"] {
+        let ww = to_wide(w_opt);
+        SendMessageW(h_wire, CB_ADDSTRING, 0, ww.as_ptr() as LPARAM);
+    }
+
+    mk_label("认证方式", 276, 0);
+    let h_auth = CreateWindowExW(
+        0,
+        combo_cls.as_ptr(),
+        ptr::null(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_HASSTRINGS,
+        px(124),
+        px(272),
+        px(380),
+        px(140),
+        hwnd,
+        PROV_ID_AUTH_MODE as HMENU,
+        hinst,
+        ptr::null_mut(),
+    );
+    SendMessageW(h_auth, WM_SETFONT, font as WPARAM, 1);
+    style_combo(h_auth, font);
+    for a_opt in [
+        "直接填写 API Key (experimental_bearer_token)",
+        "系统环境变量名 (env_key)",
+        "无需密钥 (本地服务)",
+    ] {
+        let wa = to_wide(a_opt);
+        SendMessageW(h_auth, CB_ADDSTRING, 0, wa.as_ptr() as LPARAM);
+    }
+
+    mk_label("API Key", 318, PROV_ID_AUTH_LBL);
+    let h_val = CreateWindowExW(
+        0,
+        edit_cls.as_ptr(),
+        ptr::null(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        px(133),
+        px(319),
+        px(362),
+        px(22),
+        hwnd,
+        PROV_ID_AUTH_VAL as HMENU,
+        hinst,
+        ptr::null_mut(),
+    );
+    SendMessageW(h_val, WM_SETFONT, font as WPARAM, 1);
+
+    let h_status = CreateWindowExW(
+        0,
+        static_cls.as_ptr(),
+        ptr::null(),
+        WS_CHILD | WS_VISIBLE,
+        px(24),
+        px(360),
+        px(480),
+        px(40),
+        hwnd,
+        PROV_ID_STATUS as HMENU,
+        hinst,
+        ptr::null_mut(),
+    );
+    SendMessageW(h_status, WM_SETFONT, font as WPARAM, 1);
+
+    for (id, x, w, label) in [
+        (PROV_ID_DELETE, 24, 106, "删除当前"),
+        (PROV_ID_CANCEL, 290, 82, "取消"),
+        (PROV_ID_SAVE, 380, 124, "保存并选中"),
+    ] {
+        let wl = to_wide(label);
+        let hb = CreateWindowExW(
+            0,
+            btn_cls.as_ptr(),
+            wl.as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            px(x),
+            px(422),
+            px(w),
+            px(34),
+            hwnd,
+            id as HMENU,
+            hinst,
+            ptr::null_mut(),
+        );
+        SendMessageW(hb, WM_SETFONT, font as WPARAM, 1);
+    }
+
+    populate_existing_providers_combo(hwnd, preselect);
+}
+
+unsafe extern "system" fn provider_mgr_wnd_proc(
+    hwnd: HWND,
+    msg: UINT,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let hub = match GLOBAL_UI.get() {
+        Some(h) => h,
+        None => return DefWindowProcW(hwnd, msg, wparam, lparam),
+    };
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => dialog_paint(hwnd, hub, true),
+        WM_DRAWITEM => paint_button(hub, lparam),
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            let hdc = wparam as HDC;
+            let status = lparam as HWND == GetDlgItem(hwnd, PROV_ID_STATUS as i32);
+            SetTextColor(hdc, color(if status { IRIS } else { INK }));
+            SetBkColor(hdc, color(PAPER));
+            hub.state.lock().unwrap().bg_brush as LRESULT
+        }
+        WM_COMMAND => {
+            let id = wparam & 0xFFFF;
+            let code = (wparam >> 16) & 0xFFFF;
+            if id == PROV_ID_EXISTING && code == CBN_SELCHANGE {
+                let h_existing = GetDlgItem(hwnd, PROV_ID_EXISTING as i32);
+                if let Some(sel) = combo_selected_text(h_existing) {
+                    if sel == NEW_PROVIDER_LABEL {
+                        fill_provider_form(hwnd, None);
+                    } else {
+                        fill_provider_form(hwnd, Some(&sel));
+                    }
+                }
+                return 0;
+            }
+            if id == PROV_ID_AUTH_MODE && code == CBN_SELCHANGE {
+                sync_provider_auth_controls(hwnd);
+                return 0;
+            }
+            if id == PROV_ID_CANCEL {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if id == PROV_ID_DELETE {
+                let id_txt = get_window_text_string(GetDlgItem(hwnd, PROV_ID_ID as i32))
+                    .trim()
+                    .to_string();
+                if id_txt.is_empty() {
+                    set_ctrl_text(hwnd, PROV_ID_STATUS, "请先选择要删除的已有供应商");
+                    return 0;
+                }
+                match crate::codex_bridge::delete_codex_provider(&id_txt) {
+                    Ok(true) => {
+                        let mut cfg = hub.bridge.config();
+                        if cfg.model_provider.eq_ignore_ascii_case(&id_txt) {
+                            cfg.model_provider.clear();
+                            hub.bridge.update_config(cfg);
+                        }
+                        refresh_settings_provider_combo(hub, None);
+                        populate_existing_providers_combo(hwnd, None);
+                        set_ctrl_text(hwnd, PROV_ID_STATUS, &format!("已删除供应商 {}", id_txt));
+                    }
+                    Ok(false) => {
+                        set_ctrl_text(
+                            hwnd,
+                            PROV_ID_STATUS,
+                            &format!("config.toml 中未找到 [model_providers.{}]", id_txt),
+                        );
+                    }
+                    Err(err) => {
+                        set_ctrl_text(hwnd, PROV_ID_STATUS, &format!("删除失败：{}", err));
+                    }
+                }
+                return 0;
+            }
+            if id == PROV_ID_SAVE {
+                let raw_id = get_window_text_string(GetDlgItem(hwnd, PROV_ID_ID as i32));
+                let raw_name = get_window_text_string(GetDlgItem(hwnd, PROV_ID_NAME as i32));
+                let raw_url = get_window_text_string(GetDlgItem(hwnd, PROV_ID_URL as i32));
+                let wire_idx = SendMessageW(GetDlgItem(hwnd, PROV_ID_WIRE as i32), CB_GETCURSEL, 0, 0);
+                let wire_api = if wire_idx == 1 { "chat" } else { "responses" }.to_string();
+                let auth_idx = SendMessageW(GetDlgItem(hwnd, PROV_ID_AUTH_MODE as i32), CB_GETCURSEL, 0, 0);
+                let auth_val = get_window_text_string(GetDlgItem(hwnd, PROV_ID_AUTH_VAL as i32))
+                    .trim()
+                    .to_string();
+                if auth_idx == 0 && auth_val.is_empty() {
+                    set_ctrl_text(hwnd, PROV_ID_STATUS, "请填写 API Key，或将认证方式切换为“无需密钥”");
+                    return 0;
+                }
+                if auth_idx == 1 && auth_val.is_empty() {
+                    set_ctrl_text(hwnd, PROV_ID_STATUS, "请填写系统环境变量名（如 DEEPSEEK_API_KEY）");
+                    return 0;
+                }
+                let spec = crate::codex_bridge::CodexProviderSpec {
+                    id: raw_id.trim().to_string(),
+                    name: raw_name.trim().to_string(),
+                    base_url: raw_url.trim().to_string(),
+                    wire_api,
+                    bearer_token: if auth_idx == 0 { auth_val.clone() } else { String::new() },
+                    env_key: if auth_idx == 1 { auth_val } else { String::new() },
+                };
+                match crate::codex_bridge::save_codex_provider(&spec) {
+                    Ok(()) => {
+                        let settings_open = {
+                            let h = hub.state.lock().unwrap().settings_hwnd as HWND;
+                            !h.is_null() && IsWindow(h) != 0
+                        };
+                        if settings_open {
+                            refresh_settings_provider_combo(hub, Some(&spec.id));
+                        } else {
+                            let mut cfg = hub.bridge.config();
+                            cfg.model_provider = spec.id.clone();
+                            hub.bridge.update_config(cfg);
+                        }
+                        hub.push_update(UiUpdate::Bubble {
+                            text: format!(
+                                "已保存供应商 {}（{}）{}",
+                                spec.id,
+                                spec.base_url,
+                                if settings_open {
+                                    "，请在设置窗口点击“保存并应用”切换"
+                                } else {
+                                    "，已自动切换生效"
+                                }
+                            ),
+                            kind: "done".into(),
+                        });
+                        DestroyWindow(hwnd);
+                    }
+                    Err(err) => {
+                        set_ctrl_text(hwnd, PROV_ID_STATUS, &format!("保存失败：{}", err));
+                    }
+                }
+                return 0;
+            }
+            0
+        }
+        WM_DESTROY => {
+            hub.state.lock().unwrap().provider_mgr_hwnd = 0;
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1979,16 +2536,21 @@ pub fn run_ui_loop(
     }
 
     let queue = Mutex::new(VecDeque::new());
-    let bg_brush = unsafe { CreateSolidBrush(rgb(15, 18, 25)) as isize };
-    let input_brush = unsafe { CreateSolidBrush(rgb(24, 30, 43)) as isize };
+    let bg_brush = unsafe { CreateSolidBrush(color(PAPER)) as isize };
     let font_ui = unsafe { make_font(15, 400) as isize };
-    let font_bold = unsafe { make_font(16, 700) as isize };
-    let font_small = unsafe { make_font(14, 700) as isize };
-    let font_sym = unsafe { make_font_face(16, 400, "Segoe UI Emoji") as isize };
+    let font_bold = unsafe { make_font(17, 700) as isize };
+    let font_small = unsafe { make_font(14, 400) as isize };
+    let font_timer = unsafe { make_font_face(14, 600, "Segoe UI") as isize };
 
     let on_bridge_event = Arc::new(move |ev: BridgeEvent| {
         if let Some(hub) = GLOBAL_UI.get() {
             match ev {
+                BridgeEvent::LessonStart { seq, drawing, instant, voice } => {
+                    hub.push_update(UiUpdate::LessonStart { seq, drawing, instant, voice });
+                }
+                BridgeEvent::LessonEnd { seq, success } => {
+                    hub.push_update(UiUpdate::LessonEnd { seq, success });
+                }
                 BridgeEvent::Status { state, text } => {
                     hub.push_update(UiUpdate::Status { state, text });
                 }
@@ -2025,11 +2587,38 @@ pub fn run_ui_loop(
             VoiceEvent::State { active, text, .. } => {
                 hub.push_update(UiUpdate::VoiceState { active, text });
             }
+            VoiceEvent::SpeechStart => {
+                if let Some(t) = hub.state.lock().unwrap().tts.clone() {
+                    t.cancel();
+                }
+                let show_listening = {
+                    let st = hub.state.lock().unwrap();
+                    st.bubble_kind != "partial" || st.bubble_text.trim().is_empty()
+                };
+                if show_listening {
+                    hub.push_update(UiUpdate::Bubble {
+                        text: "正在聆听…".into(),
+                        kind: "partial".into(),
+                    });
+                }
+            }
+            VoiceEvent::Level(lvl) => {
+                hub.push_update(UiUpdate::VoiceLevel(lvl));
+            }
+            VoiceEvent::Settling { remaining_ms } => {
+                hub.push_update(UiUpdate::VoiceSettling { remaining_ms });
+            }
+            VoiceEvent::Continued => {
+                hub.push_update(UiUpdate::VoiceContinued);
+            }
             VoiceEvent::Partial(text) => {
                 let clean = text.trim();
                 if !clean.is_empty() {
+                    if let Some(t) = hub.state.lock().unwrap().tts.clone() {
+                        t.cancel();
+                    }
                     hub.push_update(UiUpdate::Bubble {
-                        text: format!("🎙 [临时] {}", clean),
+                        text: clean.to_string(),
                         kind: "partial".into(),
                     });
                 }
@@ -2048,10 +2637,42 @@ pub fn run_ui_loop(
                 if clean.is_empty() {
                     return;
                 }
+                if let Some(t) = hub.state.lock().unwrap().tts.clone() {
+                    t.cancel();
+                }
+                let fast_enabled = hub
+                    .state
+                    .lock()
+                    .unwrap()
+                    .voice
+                    .as_ref()
+                    .map(|v| v.config().fast_commands)
+                    .unwrap_or(true);
+                hub.push_update(UiUpdate::Bubble {
+                    text: clean.to_string(),
+                    kind: "partial".into(),
+                });
                 // CRITICAL: dispatch off stdout reader thread so turn/steer RPC never blocks emergency stop.
                 let b_submit = Arc::clone(&bridge_for_voice);
                 let is_diag = is_diag_mode;
                 std::thread::spawn(move || {
+                    if fast_enabled && !is_diag && !b_submit.is_running() {
+                        if let Some(res) = crate::voice_fastpath::try_execute(&clean) {
+                            if let Some(h) = GLOBAL_UI.get() {
+                                match res {
+                                    Ok(label) => h.push_update(UiUpdate::Bubble {
+                                        text: format!("⚡ 已执行：{}", label),
+                                        kind: "done".into(),
+                                    }),
+                                    Err(err) => h.push_update(UiUpdate::Bubble {
+                                        text: format!("快车道未执行：{}", err),
+                                        kind: "error".into(),
+                                    }),
+                                }
+                            }
+                            return;
+                        }
+                    }
                     if !is_diag {
                         if let Some(h) = GLOBAL_UI.get() {
                             unsafe {
@@ -2110,6 +2731,7 @@ pub fn run_ui_loop(
             edit_hwnd: 0,
             bubble_hwnd: 0,
             settings_hwnd: 0,
+            provider_mgr_hwnd: 0,
             status_state: "ready".into(),
             status_text: "就绪".into(),
             bubble_text: String::new(),
@@ -2123,9 +2745,16 @@ pub fn run_ui_loop(
             drag_offset_x: 0,
             drag_offset_y: 0,
             btn_hover: false,
+            pen_hover: false,
             mic_hover: false,
             set_hover: false,
             voice_active: false,
+            voice_level_target: 0.0,
+            voice_level_bars: [0.0; 5],
+            voice_settling_total_ms: 0,
+            voice_settling_until: None,
+            mic_ptt_held: false,
+            f6_ptt_held: false,
             voice: Some(voice),
             tts: Some(tts),
             tts_speaking: false,
@@ -2136,14 +2765,18 @@ pub fn run_ui_loop(
             task_timer_outcome: TaskTimerOutcome::Idle,
             last_timer_secs: None,
             bg_brush,
-            input_brush,
+            motion: motion_allowed(),
+            animation: Motion::new(),
+            pilot_hover: false,
+            edit_hover: false,
             font_ui,
             font_bold,
             font_small,
-            font_sym,
+            font_timer,
         }),
     });
     let _ = GLOBAL_UI.set(Arc::clone(&hub));
+    timbre::init(&hub);
 
     // Start local HTTP RPC daemon
     let daemon_cb = Arc::new(|state: &str, text: &str| {
@@ -2195,14 +2828,14 @@ pub fn run_ui_loop(
         let pill_cls = to_wide("DeskPilotPillClass");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as UINT,
-            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS | 0x00020000, // CS_DROPSHADOW
             lpfnWndProc: Some(pill_wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
             hIcon: ptr::null_mut(),
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
-            hbrBackground: bg_brush as HBRUSH,
+            hbrBackground: ptr::null_mut(),
             lpszMenuName: ptr::null(),
             lpszClassName: pill_cls.as_ptr(),
             hIconSm: ptr::null_mut(),
@@ -2220,7 +2853,7 @@ pub fn run_ui_loop(
             hInstance: hinst,
             hIcon: ptr::null_mut(),
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
-            hbrBackground: CreateSolidBrush(rgb(21, 26, 36)),
+            hbrBackground: ptr::null_mut(),
             lpszMenuName: ptr::null(),
             lpszClassName: bub_cls.as_ptr(),
             hIconSm: ptr::null_mut(),
@@ -2230,8 +2863,8 @@ pub fn run_ui_loop(
         // Position bottom-center of primary work area
         let mut work = RECT::default();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as *mut _, 0);
-        let px = work.left + (work.right - work.left - PILL_W) / 2;
-        let py = work.bottom - PILL_H - 18;
+        let left = work.left + (work.right - work.left - px(PILL_W)) / 2;
+        let py = work.bottom - px(PILL_H + 18);
 
         let title = to_wide("DeskPilot");
         let pill_hwnd = CreateWindowExW(
@@ -2239,10 +2872,10 @@ pub fn run_ui_loop(
             pill_cls.as_ptr(),
             title.as_ptr(),
             WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
-            px,
+            left,
             py,
-            PILL_W,
-            PILL_H,
+            px(PILL_W),
+            px(PILL_H),
             ptr::null_mut(),
             ptr::null_mut(),
             hinst,
@@ -2251,7 +2884,8 @@ pub fn run_ui_loop(
         if pill_hwnd.is_null() {
             return Err("CreateWindowExW(pill) failed".into());
         }
-        style_win11_dark(pill_hwnd, border_color_for("ready"));
+        style_window(pill_hwnd, border_color_for("ready"), false);
+        clip_corners(pill_hwnd, px(PILL_W), px(PILL_H), PILL_H / 2);
 
         // Compact EDIT control inside pill
         let edit_cls = to_wide("EDIT");
@@ -2261,10 +2895,10 @@ pub fn run_ui_loop(
             edit_cls.as_ptr(),
             empty.as_ptr(),
             WS_CHILD | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL,
-            44,
-            13,
-            272,
-            22,
+            px(64),
+            px(18),
+            px(PEN_X - 68),
+            px(21),
             pill_hwnd,
             ptr::null_mut(),
             hinst,
@@ -2272,7 +2906,7 @@ pub fn run_ui_loop(
         );
         SendMessageW(edit_hwnd, WM_SETFONT, font_ui as WPARAM, 1);
         apply_edit_cue(edit_hwnd, DEFAULT_EDIT_CUE);
-        let prev = SetWindowLongPtrW(edit_hwnd, GWLP_WNDPROC, edit_subclass_proc as isize);
+        let prev = SetWindowLongPtrW(edit_hwnd, GWLP_WNDPROC, edit_subclass_proc as *const () as isize);
         ORIG_EDIT_PROC = std::mem::transmute(prev);
 
         // Separate WS_EX_NOACTIVATE reply bubble above pill
@@ -2281,17 +2915,18 @@ pub fn run_ui_loop(
             bub_cls.as_ptr(),
             empty.as_ptr(),
             WS_POPUP,
-            px,
-            py - 70,
-            PILL_W,
-            60,
+            left,
+            py - px(70),
+            px(PILL_W),
+            px(60),
             ptr::null_mut(),
             ptr::null_mut(),
             hinst,
             ptr::null_mut(),
         );
         if !bubble_hwnd.is_null() {
-            style_win11_dark(bubble_hwnd, rgb(38, 48, 66));
+            style_window(bubble_hwnd, color(LINE), true);
+            clip_corners(bubble_hwnd, px(PILL_W), px(60), 18);
         }
 
         {
@@ -2304,6 +2939,7 @@ pub fn run_ui_loop(
         // Track the last external foreground window every 250ms so focus can be returned on submit
         SetTimer(pill_hwnd, TIMER_FOCUS_TRACK, 250, ptr::null());
 
+        update_motion(pill_hwnd, &hub);
         ShowWindow(pill_hwnd, SW_SHOW);
         UpdateWindow(pill_hwnd);
 
@@ -2332,6 +2968,30 @@ pub fn run_ui_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_targets_are_separate_and_inside_the_pill() {
+        let mic = area(MIC_X, MIC_Y, MIC_W, MIC_H);
+        let settings = area(SET_X, SET_Y, SET_W, SET_H);
+        let submit = area(BTN_X, BTN_Y, BTN_W, BTN_H);
+        assert!(px(PEN_X + 36) < px(TIMER_X));
+        assert!(mic.left > px(TIMER_X + TIMER_W));
+        assert!(mic.right < settings.left && settings.right < submit.left);
+        assert!(submit.right < px(PILL_W) && submit.bottom < px(PILL_H));
+        assert!(inside(submit, px(BTN_X + BTN_W / 2), px(PILL_H / 2)));
+        assert!(!inside(submit, settings.right, px(PILL_H / 2)));
+    }
+
+    #[test]
+    fn bubble_text_never_covers_review_or_playback_actions() {
+        let rc = area(0, 0, PILL_W, 110);
+        let review = bubble_view(rc.right, rc.bottom, true, false);
+        let (send, cancel) = review_buttons(rc);
+        assert!(review.bottom < send.top && send.right < cancel.left);
+        assert!(cancel.right < rc.right && cancel.bottom < rc.bottom);
+        let reply = bubble_view(rc.right, rc.bottom, false, true);
+        assert!(reply.right < speak_area(rc).left);
+    }
 
     #[test]
     fn format_task_elapsed_formats_mm_ss_and_hh_mm_ss() {
@@ -2405,8 +3065,8 @@ mod tests {
         assert_eq!(edit_cue_for_status("ready", "就绪"), DEFAULT_EDIT_CUE);
         assert_eq!(edit_cue_for_status("done", ""), DEFAULT_EDIT_CUE);
         assert_eq!(edit_cue_for_status("paused", "已暂停桌面控制"), "已暂停桌面控制");
-        assert_eq!(edit_cue_color_for("running"), rgb(147, 197, 253));
-        assert_eq!(edit_cue_color_for("ready"), rgb(130, 145, 168));
+        assert_eq!(edit_cue_color_for("running"), color(IRIS));
+        assert_eq!(edit_cue_color_for("ready"), color(MUTED));
     }
 
     #[test]

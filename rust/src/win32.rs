@@ -107,10 +107,12 @@ pub const WM_APP: UINT = 0x8000;
 
 pub const EM_SETCUEBANNER: UINT = 0x1501;
 pub const CB_ADDSTRING: UINT = 0x0143;
+pub const CB_RESETCONTENT: UINT = 0x014B;
 pub const CB_SETCURSEL: UINT = 0x014E;
 pub const CB_GETCURSEL: UINT = 0x0147;
 pub const CB_GETLBTEXT: UINT = 0x0148;
 pub const CB_GETLBTEXTLEN: UINT = 0x0149;
+pub const CBN_SELCHANGE: usize = 1;
 
 pub const SW_HIDE: INT = 0;
 pub const SW_SHOW: INT = 5;
@@ -414,6 +416,7 @@ extern "system" {
     pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut DWORD) -> DWORD;
     pub fn PostThreadMessageW(idThread: DWORD, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     pub fn IsWindow(hWnd: HWND) -> BOOL;
+    pub fn EnableWindow(hWnd: HWND, bEnable: BOOL) -> BOOL;
     pub fn EnumWindows(lpEnumFunc: WNDENUMPROC, lParam: LPARAM) -> BOOL;
     pub fn GetClassNameW(hWnd: HWND, lpClassName: *mut u16, nMaxCount: INT) -> INT;
     pub fn GetWindowTextW(hWnd: HWND, lpString: *mut u16, nMaxCount: INT) -> INT;
@@ -729,4 +732,108 @@ pub unsafe fn com_release(ptr: *mut c_void) {
     let vtable = *(ptr as *const *const *const c_void);
     let release_fn: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtable.add(2));
     release_fn(ptr);
+}
+
+pub type HKEY = *mut c_void;
+pub const HKEY_CURRENT_USER: HKEY = 0x8000_0001usize as HKEY;
+pub const KEY_READ: DWORD = 0x20019;
+pub const REG_SZ: DWORD = 1;
+pub const REG_EXPAND_SZ: DWORD = 2;
+pub const REG_DWORD: DWORD = 4;
+
+#[link(name = "advapi32")]
+extern "system" {
+    pub fn RegOpenKeyExW(
+        hKey: HKEY,
+        lpSubKey: *const u16,
+        ulOptions: DWORD,
+        samDesired: DWORD,
+        phkResult: *mut HKEY,
+    ) -> LONG;
+    pub fn RegQueryValueExW(
+        hKey: HKEY,
+        lpValueName: *const u16,
+        lpReserved: *mut DWORD,
+        lpType: *mut DWORD,
+        lpData: *mut u8,
+        lpcbData: *mut DWORD,
+    ) -> LONG;
+    pub fn RegCloseKey(hKey: HKEY) -> LONG;
+}
+
+/// Read a REG_DWORD value under HKEY_CURRENT_USER. Returns None on any error or type mismatch.
+pub fn reg_read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let name_w: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey: HKEY = std::ptr::null_mut();
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut reg_type: DWORD = 0;
+        let mut val: u32 = 0;
+        let mut size: DWORD = std::mem::size_of::<u32>() as DWORD;
+        let rc = RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            &mut val as *mut u32 as *mut u8,
+            &mut size,
+        );
+        RegCloseKey(hkey);
+        if rc == 0 && reg_type == REG_DWORD && size == 4 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+}
+
+/// Read a REG_SZ / REG_EXPAND_SZ value under HKEY_CURRENT_USER. Returns None on any error.
+pub fn reg_read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let name_w: Vec<u16> = value_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey: HKEY = std::ptr::null_mut();
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut reg_type: DWORD = 0;
+        let mut size: DWORD = 0;
+        let rc_len = RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut size,
+        );
+        if rc_len != 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) || size == 0 {
+            RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf: Vec<u8> = vec![0u8; size as usize];
+        let rc = RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr(),
+            &mut size,
+        );
+        RegCloseKey(hkey);
+        if rc != 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+            return None;
+        }
+        let u16_len = (size as usize) / 2;
+        let mut wide: Vec<u16> = Vec::with_capacity(u16_len);
+        for chunk in buf[..u16_len * 2].chunks_exact(2) {
+            wide.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        while wide.last() == Some(&0) {
+            wide.pop();
+        }
+        String::from_utf16(&wide).ok()
+    }
 }

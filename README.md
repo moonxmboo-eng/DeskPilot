@@ -2,6 +2,16 @@
 
 Windows 本地 stdio MCP 服务（`Skydive-r4`）。用同一个 Agent 观察画面和操作鼠标键盘。语音由本机 X-ASR 处理，视觉可由 Agent 自己完成，也可以让兼容 Chat Completions 的模型提议一步。
 
+## Windows 原生版
+
+在项目根目录用 Rust 的 Windows MSVC 工具链运行 `cargo build --release --locked --manifest-path rust/Cargo.toml`，生成的 GUI 和 MCP 程序位于 `rust/target/release/`。将它们与 `deskpilot-client.mjs`、`deskpilot-service.mjs` 放在同一目录。使用语音时还需准备相应的 Python 环境、语音脚本和本地模型。
+
+- 画笔支持屏幕标注和分步讲解。Node 客户端的 `dp.roi()` 和 `dp.burst()` 可分别获取局部画面和连续画面。
+- 语音支持 SenseVoice、Qwen、按住说话和本地快捷指令。示例配置默认关闭云端识别和语音播报。启用云端识别或云端播报后，相应的音频或文本会发送到配置的服务。
+- `dp.memList()`、`dp.memRead()` 和 `dp.memSave()` 管理本地记忆。匹配的记忆可能随上下文发送给当前 Agent，请勿存入密钥或私人资料。
+
+源码包不包含本地模型、录音、声纹、会话记录、可执行文件或验收目录。请在本机配置服务，保留 `voice_config.example.json` 中的空密钥。提交前请检查 `agent_bridge.json`，避免提交运行时写入的路径和自定义命令。
+
 ## 快速上手（Skydive-r4 守护进程模式，推荐）
 
 Gemini Desktop / Qoder 等 MCP 宿主常以 `Low (0x1000)` 低完整性沙箱启动 stdio 子进程，Windows UIPI 会静默拦截对普通 `Medium (0x2000)` 窗口的 `SendInput` 与全局热键。`Skydive-r4` 参考 Skydive 的分离进程架构，将桌面控制运行在常规 `Medium` 权限守护进程中：

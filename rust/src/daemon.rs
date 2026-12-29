@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::capture::{capture_screen_png, desktop_context};
+use crate::capture::{
+    capture_contact_sheet, capture_screen_compact, capture_screen_overview, capture_screen_png,
+    capture_screen_roi, desktop_context, notify_desktop_action, record_current_observed_thumb,
+};
 use crate::input::{execute_action, is_paused, release_all_modifiers, set_paused};
 use crate::json::{self, base64_encode, Json};
 
@@ -18,6 +21,24 @@ pub struct DaemonState {
     pub token: String,
     pub on_activity: ActivityCb,
     desktop_lock: Mutex<()>,
+}
+
+// Drawing is a visual operation. It must never enter the input injector.
+fn is_drawing(action: &Json) -> bool {
+    action.get("kind").and_then(Json::as_str) == Some("draw")
+}
+
+fn dispatch_action(action: &Json) -> Result<Json, String> {
+    if is_drawing(action) {
+        return crate::ui::ink::request(action);
+    }
+    if crate::ui::ink::editing() {
+        return Err("请先完成或收起画图，再操作桌面".into());
+    }
+    execute_action(action).map_err(|err| {
+        release_all_modifiers();
+        err
+    })
 }
 
 impl DaemonState {
@@ -76,7 +97,16 @@ impl DaemonState {
             "desktop_observe" => {
                 let _guard = self.desktop_lock.lock().unwrap();
                 (self.on_activity)("running", "正在截屏观察…");
-                let frame = capture_screen_png()?;
+                let compact = args
+                    .get("compact")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let frame = if compact {
+                    capture_screen_compact()?
+                } else {
+                    capture_screen_png()?
+                };
+                record_current_observed_thumb();
                 let os_ctx = desktop_context();
                 let meta = Json::obj(vec![
                     ("width", Json::Num(frame.width as f64)),
@@ -100,14 +130,152 @@ impl DaemonState {
                     ("png_b64", Json::Str(base64_encode(&frame.png))),
                 ]))
             }
+            "desktop_observe_roi" => {
+                let _guard = self.desktop_lock.lock().unwrap();
+                (self.on_activity)("running", "正在局部高清裁剪…");
+                let cx = args.get("x").and_then(|v| v.as_f64());
+                let cy = args.get("y").and_then(|v| v.as_f64());
+                let crop_w = args
+                    .get("width")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(480) as i32;
+                let crop_h = args
+                    .get("height")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(360) as i32;
+                let quality = args
+                    .get("quality")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(82);
+                let include_overview = args
+                    .get("overview")
+                    .or_else(|| args.get("include_overview"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let overview = if include_overview {
+                    Some(capture_screen_overview()?)
+                } else {
+                    None
+                };
+                let roi = capture_screen_roi(cx, cy, crop_w, crop_h, quality)?;
+                record_current_observed_thumb();
+                let os_ctx = desktop_context();
+
+                let meta = Json::obj(vec![
+                    ("mode", Json::Str("roi".into())),
+                    ("width", Json::Num(roi.frame.width as f64)),
+                    ("height", Json::Num(roi.frame.height as f64)),
+                    (
+                        "original_size",
+                        Json::Arr(vec![
+                            Json::Num(roi.frame.orig_width as f64),
+                            Json::Num(roi.frame.orig_height as f64),
+                        ]),
+                    ),
+                    (
+                        "roi_center_norm",
+                        Json::Arr(vec![
+                            Json::Num(roi.center_norm[0]),
+                            Json::Num(roi.center_norm[1]),
+                        ]),
+                    ),
+                    (
+                        "roi_bounds_norm",
+                        Json::Arr(vec![
+                            Json::Num(roi.bounds_norm[0]),
+                            Json::Num(roi.bounds_norm[1]),
+                            Json::Num(roi.bounds_norm[2]),
+                            Json::Num(roi.bounds_norm[3]),
+                        ]),
+                    ),
+                    ("coordinates", Json::Str("normalized 0..1000".into())),
+                    ("os_context", os_ctx),
+                ]);
+                let mut out = Json::obj(vec![
+                    ("meta", meta),
+                    ("png_b64", Json::Str(base64_encode(&roi.frame.png))),
+                ]);
+                if let Some(ov) = overview {
+                    out.insert("overview_png_b64", Json::Str(base64_encode(&ov.png)));
+                }
+                (self.on_activity)(
+                    "ready",
+                    &format!("已局部放大 ({}×{})", roi.frame.width, roi.frame.height),
+                );
+                Ok(out)
+            }
+            "desktop_observe_burst" => {
+                let _guard = self.desktop_lock.lock().unwrap();
+                let frames = args
+                    .get("frames")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(4)
+                    .clamp(2, 4) as usize;
+                let duration_ms = args
+                    .get("duration_ms")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(500)
+                    .clamp(100, 5000) as u64;
+                let quality = args
+                    .get("quality")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(70);
+                (self.on_activity)(
+                    "running",
+                    &format!("正在连续采帧 ({}帧/{}ms)…", frames, duration_ms),
+                );
+                let sheet = capture_contact_sheet(frames, duration_ms, quality)?;
+                record_current_observed_thumb();
+                let os_ctx = desktop_context();
+                let ts_arr = sheet
+                    .timestamps_ms
+                    .iter()
+                    .map(|&ms| Json::Num(ms as f64))
+                    .collect();
+                let meta = Json::obj(vec![
+                    ("mode", Json::Str("contact_sheet".into())),
+                    ("width", Json::Num(sheet.frame.width as f64)),
+                    ("height", Json::Num(sheet.frame.height as f64)),
+                    (
+                        "original_size",
+                        Json::Arr(vec![
+                            Json::Num(sheet.frame.orig_width as f64),
+                            Json::Num(sheet.frame.orig_height as f64),
+                        ]),
+                    ),
+                    ("frames", Json::Num(sheet.timestamps_ms.len() as f64)),
+                    ("duration_ms", Json::Num(duration_ms as f64)),
+                    (
+                        "layout",
+                        Json::Str(format!("{}x{}", sheet.cols, sheet.rows)),
+                    ),
+                    (
+                        "tile_size",
+                        Json::Arr(vec![
+                            Json::Num(sheet.tile_width as f64),
+                            Json::Num(sheet.tile_height as f64),
+                        ]),
+                    ),
+                    ("timestamps_ms", Json::Arr(ts_arr)),
+                    ("coordinates", Json::Str("normalized 0..1000".into())),
+                    ("os_context", os_ctx),
+                ]);
+                (self.on_activity)(
+                    "ready",
+                    &format!("已生成 {}×{} 拼图", sheet.cols, sheet.rows),
+                );
+                Ok(Json::obj(vec![
+                    ("meta", meta),
+                    ("png_b64", Json::Str(base64_encode(&sheet.frame.png))),
+                ]))
+            }
             "desktop_act" => {
                 let _guard = self.desktop_lock.lock().unwrap();
                 let action = args.get("action").ok_or("Missing action")?;
-                let res = execute_action(action);
-                if res.is_err() {
-                    release_all_modifiers();
-                }
-                res
+                let res = dispatch_action(action)?;
+                notify_desktop_action(false);
+                Ok(res)
             }
             "desktop_act_batch" => {
                 let _guard = self.desktop_lock.lock().unwrap();
@@ -118,7 +286,12 @@ impl DaemonState {
                 if actions.is_empty() {
                     return Err("actions must be a non-empty list".into());
                 }
-                let _session = crate::input::ActionSession::begin()?;
+                // A pure scene update neither claims the mouse nor releases held keys.
+                let _session = if actions.iter().all(is_drawing) {
+                    None
+                } else {
+                    Some(crate::input::ActionSession::begin()?)
+                };
                 let mut results = Vec::with_capacity(actions.len());
                 for (idx, act) in actions.iter().enumerate() {
                     let kind = act
@@ -130,10 +303,12 @@ impl DaemonState {
                         "running",
                         &format!("执行 {}/{}：{}", idx + 1, actions.len(), kind),
                     );
-                    let res = match execute_action(act) {
+                    let res = match dispatch_action(act) {
                         Ok(r) => r,
                         Err(e) => {
-                            release_all_modifiers();
+                            if is_drawing(act) || crate::ui::ink::editing() {
+                                (self.on_activity)("error", &e);
+                            }
                             return Err(e);
                         }
                     };
@@ -168,6 +343,7 @@ impl DaemonState {
                         thread::sleep(Duration::from_millis(50));
                     }
                     let frame = capture_screen_png()?;
+                    notify_desktop_action(true);
                     let meta = Json::obj(vec![
                         ("width", Json::Num(frame.width as f64)),
                         ("height", Json::Num(frame.height as f64)),
@@ -184,6 +360,7 @@ impl DaemonState {
                     out.insert("after", meta);
                     out.insert("png_b64", Json::Str(base64_encode(&frame.png)));
                 } else {
+                    notify_desktop_action(false);
                     let meta = Json::obj(vec![
                         ("coordinates", Json::Str("normalized 0..1000".into())),
                         ("os_context", os_ctx),
@@ -192,6 +369,46 @@ impl DaemonState {
                 }
                 (self.on_activity)("ready", "批量完成");
                 Ok(out)
+            }
+            "memory_list" => Ok(crate::memory::list_memories_json(&self.app_dir)),
+            "memory_read" => {
+                let key = args
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing memory key")?;
+                let (canonical, content) = crate::memory::read_memory(&self.app_dir, key)?;
+                Ok(Json::obj(vec![
+                    ("ok", Json::Bool(true)),
+                    ("key", Json::Str(canonical)),
+                    ("content", Json::Str(content)),
+                ]))
+            }
+            "memory_save" => {
+                let key = args
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing memory key")?;
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing memory content")?;
+                let append = args
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|m| m.eq_ignore_ascii_case("append"))
+                    || args
+                        .get("append")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                let (canonical, bytes) =
+                    crate::memory::save_memory(&self.app_dir, key, content, append)?;
+                (self.on_activity)("ready", &format!("已更新记忆：{}", canonical));
+                Ok(Json::obj(vec![
+                    ("ok", Json::Bool(true)),
+                    ("key", Json::Str(canonical)),
+                    ("bytes", Json::Num(bytes as f64)),
+                    ("mode", Json::Str(if append { "append" } else { "replace" }.into())),
+                ]))
             }
             _ => Err(format!("Unknown tool: {}", tool)),
         }

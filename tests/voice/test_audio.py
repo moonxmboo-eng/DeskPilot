@@ -230,6 +230,17 @@ class AudioFrontEndTests(unittest.TestCase):
         self.assertTrue(any(e.kind == "frame" and e.samples.size > 0 for e in evs1))
         self.assertTrue(any(e.kind == "frame" and e.samples.size > 0 for e in evs2))
 
+    def test_reset_clears_raw_to_spk_alignment(self):
+        denoiser = _FakeGtcrnDenoiser()
+        fe = AudioFrontEnd(vad_model=None, denoiser=denoiser)
+        for i in range(6):
+            fe.push(np.ones(512, dtype=np.float32) * 0.1, 16000, i * 512)
+        self.assertGreater(len(fe._raw_to_spk), 0)
+        fe.reset()
+        self.assertEqual(fe._raw_to_spk, [])
+        self.assertEqual(fe._out_sample_cursor, 0)
+        self.assertEqual(fe._spk_cursor, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

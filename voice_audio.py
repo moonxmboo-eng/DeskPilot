@@ -85,7 +85,7 @@ class StreamResampler:
 
 @dataclass
 class AudioEvent:
-    kind: str  # "frame" | "utterance" | "gap"
+    kind: str  # "frame" | "speech_start" | "settling" | "continued" | "utterance" | "gap"
     start_sample: int
     end_sample: int
     samples: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float32))
@@ -95,6 +95,7 @@ class AudioEvent:
     raw_in_sample: int = 0
     denoise_ms: float = 0.0
     vad_endpoint_wait_estimated_ms: float = 0.0
+    remaining_ms: int = 0
 
 
 class _RingBuffer:
@@ -183,22 +184,106 @@ class SileroVadSegmenter:
         self._vad = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=max(30.0, max_utterance_s + 10.0))
         self._pending = np.empty(0, dtype=np.float32)
         self._timeline_offset = 0  # global 16 kHz sample corresponding to VAD internal index 0
+        self._processed_samples = 0
         self._emitted_until = 0
         self._gap_cutoff = 0  # reject segments that began strictly before this sample
         self._awaiting_quiet_after_gap = False
+        self._in_speech = False
+        self._speech_onset_sample: int | None = None
+        self._speech_started_flag = False
+        self._noise_floor = 0.0025
+        self._last_voiced_sample = 0
+        self._voiced_run_samples = 0
+        self._pause_phase = "listening"  # "listening" | "voiced" | "settling"
+        self._settling_remaining_ms: int | None = None
+        self._continued_flag = False
+
+    @property
+    def in_speech(self) -> bool:
+        return self._in_speech
+
+    @property
+    def speech_onset_sample(self) -> int | None:
+        return self._speech_onset_sample
+
+    def consume_speech_started(self) -> bool:
+        flag = self._speech_started_flag
+        self._speech_started_flag = False
+        return flag
+
+    def consume_settling(self) -> int | None:
+        rem = self._settling_remaining_ms
+        self._settling_remaining_ms = None
+        return rem
+
+    def consume_continued(self) -> bool:
+        flag = self._continued_flag
+        self._continued_flag = False
+        return flag
 
     def reset(self, timeline_offset: int = 0) -> None:
         self._vad.reset()
         self._pending = np.empty(0, dtype=np.float32)
         self._timeline_offset = int(timeline_offset)
+        self._processed_samples = int(timeline_offset)
         self._emitted_until = int(timeline_offset)
         self._gap_cutoff = int(timeline_offset)
         self._awaiting_quiet_after_gap = False
+        self._in_speech = False
+        self._speech_onset_sample = None
+        self._speech_started_flag = False
+        self._last_voiced_sample = int(timeline_offset)
+        self._voiced_run_samples = 0
+        self._pause_phase = "listening"
+        self._settling_remaining_ms = None
+        self._continued_flag = False
 
     def mark_gap(self, timeline_offset: int) -> None:
         """Invalidate any in-flight utterance spanning an audio discontinuity."""
         self.reset(timeline_offset=timeline_offset)
         self._awaiting_quiet_after_gap = True
+
+    def _poll_speech_state(self, win: np.ndarray) -> None:
+        fn = getattr(self._vad, "is_speech_detected", None)
+        if not callable(fn):
+            return
+        try:
+            now_speech = bool(fn())
+        except Exception:
+            return
+        rms = float(np.sqrt(np.mean(win * win) + 1e-12))
+        if not now_speech:
+            self._noise_floor = min(0.012, 0.96 * self._noise_floor + 0.04 * rms)
+        if now_speech and not self._in_speech:
+            self._in_speech = True
+            self._speech_onset_sample = max(self._emitted_until, self._gap_cutoff, self._processed_samples - self.min_speech_samples)
+            self._speech_started_flag = True
+            self._last_voiced_sample = self._processed_samples
+            self._voiced_run_samples = VAD_WINDOW
+            self._pause_phase = "listening"
+            self._settling_remaining_ms = None
+            self._continued_flag = False
+        elif not now_speech and self._in_speech:
+            self._in_speech = False
+            self._speech_onset_sample = None
+            self._pause_phase = "listening"
+            self._voiced_run_samples = 0
+        elif now_speech and self._in_speech:
+            voiced_thresh = max(0.0035, 1.8 * self._noise_floor)
+            if rms >= voiced_thresh:
+                self._last_voiced_sample = self._processed_samples
+                self._voiced_run_samples += VAD_WINDOW
+                if self._pause_phase == "settling" and self._voiced_run_samples >= int(self.sample_rate * 0.040):
+                    self._pause_phase = "listening"
+                    self._continued_flag = True
+                if self._voiced_run_samples >= int(self.sample_rate * 0.120):
+                    self._pause_phase = "voiced"
+            else:
+                self._voiced_run_samples = 0
+                quiet_ms = (self._processed_samples - self._last_voiced_sample) * 1000.0 / float(self.sample_rate)
+                if self._pause_phase == "voiced" and quiet_ms >= 96.0 and quiet_ms < self.silence_ms:
+                    self._pause_phase = "settling"
+                    self._settling_remaining_ms = max(0, int(round(self.silence_ms - quiet_ms)))
 
     def feed(self, samples_16k: np.ndarray, *, flush: bool = False) -> list[tuple[int, int, bool, int]]:
         """Feed 16 kHz samples and return (raw_start, raw_end, truncated, speech_end) spans."""
@@ -211,8 +296,11 @@ class SileroVadSegmenter:
         spans: list[tuple[int, int, bool, int]] = []
         pos = 0
         while pos + VAD_WINDOW <= self._pending.size:
-            self._vad.accept_waveform(self._pending[pos : pos + VAD_WINDOW])
+            win = self._pending[pos : pos + VAD_WINDOW]
+            self._vad.accept_waveform(win)
             pos += VAD_WINDOW
+            self._processed_samples += VAD_WINDOW
+            self._poll_speech_state(win)
             spans.extend(self._drain())
         self._pending = self._pending[pos:].copy()
 
@@ -220,8 +308,11 @@ class SileroVadSegmenter:
             if self._pending.size > 0:
                 pad = np.zeros(VAD_WINDOW - self._pending.size, dtype=np.float32)
                 self._vad.accept_waveform(np.concatenate([self._pending, pad]))
+                self._processed_samples += VAD_WINDOW
                 self._pending = np.empty(0, dtype=np.float32)
             self._vad.flush()
+            self._in_speech = False
+            self._speech_onset_sample = None
             spans.extend(self._drain())
         return spans
 
@@ -292,7 +383,6 @@ class AudioFrontEnd:
             self._vad = SileroVadSegmenter(self._vad_model, **self._vad_kwargs)
         self._out_sample_cursor = 0
         self._spk_cursor = 0
-        self._raw_to_spk: list[tuple[int, int]] = []
         self._raw_to_spk: list[tuple[int, int]] = []  # (raw_end, spk_end) monotonic alignment checkpoints
         self._in_sample_expected: int | None = None
         self._last_raw_in_sample = 0
@@ -302,6 +392,37 @@ class AudioFrontEnd:
     @property
     def has_vad(self) -> bool:
         return self._vad is not None
+
+    @property
+    def in_speech(self) -> bool:
+        return bool(self._vad is not None and self._vad.in_speech)
+
+    def update_vad_pace(self, *, silence_ms: int, preroll_ms: int | None = None, tail_ms: int | None = None) -> None:
+        """Hot-update Silero VAD endpoint silence / preroll / tail without reloading ASR models."""
+        self._vad_kwargs["silence_ms"] = int(silence_ms)
+        if preroll_ms is not None:
+            self._vad_kwargs["preroll_ms"] = int(preroll_ms)
+        if tail_ms is not None:
+            self._vad_kwargs["tail_ms"] = int(tail_ms)
+        if self._vad_model is not None and self._vad_model.is_file():
+            self._vad = SileroVadSegmenter(self._vad_model, **self._vad_kwargs)
+            self._vad.reset(self._out_sample_cursor)
+
+    def active_speech_audio(self, max_s: float = 8.0) -> np.ndarray | None:
+        """Return current in-progress utterance audio [onset - preroll, now] for live partial ASR."""
+        if self._vad is None or not self._vad.in_speech:
+            return None
+        onset = self._vad.speech_onset_sample
+        if onset is None:
+            return None
+        start = max(self._vad._emitted_until, self._vad._gap_cutoff, onset - self._vad.preroll_samples)
+        end = self._raw_ring.end_sample
+        max_len = int(TARGET_RATE * max_s)
+        if end - start > max_len:
+            start = end - max_len
+        if end <= start:
+            return None
+        return self._raw_ring.slice(start, end)
 
     @property
     def resampler_delay_samples(self) -> float:
@@ -371,6 +492,7 @@ class AudioFrontEnd:
     def reset(self) -> None:
         self._raw_ring.reset(base_sample=0)
         self._spk_ring.reset(base_sample=0)
+        self._raw_to_spk.clear()
         if self._resampler is not None:
             self._resampler.reset()
         if self._vad is not None:
@@ -422,6 +544,36 @@ class AudioFrontEnd:
 
         if self._vad is not None:
             spans = self._vad.feed(chunk16, flush=flush)
+            if self._vad.consume_speech_started():
+                onset = self._vad.speech_onset_sample or self._out_sample_cursor
+                events.append(
+                    AudioEvent(
+                        kind="speech_start",
+                        start_sample=onset,
+                        end_sample=self._out_sample_cursor,
+                        raw_in_sample=raw_in_sample,
+                    )
+                )
+            rem_ms = self._vad.consume_settling()
+            if rem_ms is not None and not spans:
+                events.append(
+                    AudioEvent(
+                        kind="settling",
+                        start_sample=self._out_sample_cursor,
+                        end_sample=self._out_sample_cursor,
+                        raw_in_sample=raw_in_sample,
+                        remaining_ms=rem_ms,
+                    )
+                )
+            if self._vad.consume_continued() and not spans:
+                events.append(
+                    AudioEvent(
+                        kind="continued",
+                        start_sample=self._out_sample_cursor,
+                        end_sample=self._out_sample_cursor,
+                        raw_in_sample=raw_in_sample,
+                    )
+                )
             for u_start, u_end, truncated, seg_end in spans:
                 # Clamp end to available raw ring end (never invent samples past current buffer).
                 actual_end = min(u_end, self._raw_ring.end_sample)
@@ -433,15 +585,20 @@ class AudioFrontEnd:
                     actual_end = u_start + utt_raw.size
                     truncated = True
                 # Speaker view is independent and capped separately (never trims Qwen raw onset!).
+                # Trim excess post-speech tail noise (>64 ms after VAD speech end) when speech is long enough.
+                spk_raw_end = min(actual_end, seg_end + int(TARGET_RATE * 0.064))
+                if spk_raw_end - u_start < int(TARGET_RATE * 0.32):
+                    spk_raw_end = actual_end
                 if self._denoiser is None:
-                    utt_spk = utt_raw[-self._speaker_max_samples :].copy()
+                    spk_slice = self._raw_ring.slice(u_start, spk_raw_end)
+                    utt_spk = spk_slice[-self._speaker_max_samples :].copy()
                 else:
                     # Map raw utterance boundaries via GTCRN output checkpoints (no coordinate drift).
                     spk_lo = spk_hi = None
                     for r_end, s_end in self._raw_to_spk:
                         if spk_lo is None and r_end >= u_start:
                             spk_lo = s_end
-                        if r_end >= actual_end:
+                        if r_end >= spk_raw_end:
                             spk_hi = s_end
                             break
                     if spk_lo is None:
@@ -625,39 +782,72 @@ def open_input_stream_resilient(
         if max_ch >= 2:
             ch_candidates.append(2)
         for ch in ch_candidates:
-            stream = None
-            try:
-                stream = sd.InputStream(
-                    device=dev_idx,
-                    channels=ch,
-                    dtype="float32",
-                    samplerate=rate,
-                    blocksize=blocksize,
-                    callback=callback,
-                )
-                stream.start()
-                label = f"{dev_name} ({api_name})" if api_name else dev_name
-                return stream, rate, label
-            except Exception as exc:
-                last_exc = exc
-                if stream is not None:
-                    try:
-                        stream.stop()
-                    except Exception:
-                        pass
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
+            for lat in ("low", None):
+                stream = None
+                try:
+                    kwargs = dict(
+                        device=dev_idx,
+                        channels=ch,
+                        dtype="float32",
+                        samplerate=rate,
+                        blocksize=blocksize,
+                        callback=callback,
+                    )
+                    if lat is not None:
+                        kwargs["latency"] = lat
+                    stream = sd.InputStream(**kwargs)
+                    stream.start()
+                    label = f"{dev_name} ({api_name})" if api_name else dev_name
+                    return stream, rate, label
+                except Exception as exc:
+                    last_exc = exc
+                    if stream is not None:
+                        try:
+                            stream.stop()
+                        except Exception:
+                            pass
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
         return None
 
-    # Pass 1: try safe Host APIs in priority order (WASAPI -> DirectSound -> MME, never WDM-KS)
-    for dev_idx, dev, api_name in _iter_safe_input_candidates(sd, preference):
+    pref_norm = (preference or "wasapi-default").strip().lower()
+    prefer_wasapi = not pref_norm or pref_norm == "wasapi-default" or pref_norm.startswith("wasapi:")
+    candidates = _iter_safe_input_candidates(sd, preference)
+    wasapi_cands = [c for c in candidates if "wasapi" in c[2].lower()]
+    other_cands = [c for c in candidates if "wasapi" not in c[2].lower()]
+
+    # Pass 1a: try preferred WASAPI devices first so voiceprint stays on the enrollment mic/rate.
+    if prefer_wasapi and wasapi_cands:
+        for dev_idx, dev, api_name in wasapi_cands:
+            res = _try_open_and_start(dev_idx, dev, api_name)
+            if res is not None:
+                return res
+        # Windows WASAPI handles can transiently fail right after close; reinit PortAudio once before
+        # degrading to DirectSound 44.1 kHz.
+        time.sleep(0.08)
+        _try_reinit_portaudio(sd)
+        refreshed = _iter_safe_input_candidates(sd, preference)
+        for dev_idx, dev, api_name in refreshed:
+            if "wasapi" not in api_name.lower():
+                continue
+            res = _try_open_and_start(dev_idx, dev, api_name)
+            if res is not None:
+                return res
+        other_cands = [c for c in refreshed if "wasapi" not in c[2].lower()]
+        for dev_idx, dev, api_name in other_cands:
+            res = _try_open_and_start(dev_idx, dev, api_name)
+            if res is not None:
+                return res
+        raise last_exc if last_exc is not None else RuntimeError("audio device open failed")
+
+    # Non-WASAPI preference: try safe Host APIs in priority order, then refresh PortAudio once.
+    for dev_idx, dev, api_name in candidates:
         res = _try_open_and_start(dev_idx, dev, api_name)
         if res is not None:
             return res
 
-    # Pass 2: refresh PortAudio backend and retry safe Host APIs
     _try_reinit_portaudio(sd)
     for dev_idx, dev, api_name in _iter_safe_input_candidates(sd, preference):
         res = _try_open_and_start(dev_idx, dev, api_name)

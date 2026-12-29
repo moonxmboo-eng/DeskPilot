@@ -13,7 +13,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::capture::{capture_screen_compact, capture_screen_png, capture_screen_thumb, desktop_context_line, thumb_changed};
+use crate::capture::{
+    action_trigger_seq, capture_screen_compact, capture_screen_png, capture_screen_thumb,
+    desktop_context_line, foreground_window_signature, latest_observed_thumb, observed_frame_seq,
+    thumb_changed,
+};
 use crate::json::{self, base64_encode, quote_json_str, read_toml_string, Json};
 use crate::win32::{ProcessJob, CREATE_NO_WINDOW};
 
@@ -114,6 +118,8 @@ impl BridgeConfig {
 
 #[derive(Debug, Clone)]
 pub enum BridgeEvent {
+    LessonStart { seq: u64, drawing: bool, instant: Option<bool>, voice: Option<bool> },
+    LessonEnd { seq: u64, success: bool },
     Status { state: String, text: String },
     Bubble { text: String, kind: String },
     TurnSucceeded {
@@ -126,9 +132,25 @@ pub enum BridgeEvent {
 
 pub type EventCb = Arc<dyn Fn(BridgeEvent) + Send + Sync>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexProviderSpec {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub wire_api: String,
+    pub bearer_token: String,
+    pub env_key: String,
+}
+
+pub fn codex_config_path() -> Option<PathBuf> {
+    std::env::var("USERPROFILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|profile| PathBuf::from(profile).join(".codex").join("config.toml"))
+}
+
 fn codex_config_toml() -> String {
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let p = PathBuf::from(profile).join(".codex").join("config.toml");
+    if let Some(p) = codex_config_path() {
         if let Ok(s) = fs::read_to_string(&p) {
             return s;
         }
@@ -148,6 +170,37 @@ pub fn codex_default_model() -> String {
     read_toml_string(&toml, None, "model").unwrap_or_default()
 }
 
+fn parse_provider_section_header(line: &str) -> Option<String> {
+    let t = line.trim();
+    if let Some(rest) = t.strip_prefix("[model_providers.") {
+        if let Some(end) = rest.find(']') {
+            let tail = rest[end + 1..].trim();
+            if !tail.is_empty() && !tail.starts_with('#') {
+                return None;
+            }
+            let name = rest[..end].trim().trim_matches('"').trim_matches('\'');
+            if !name.is_empty() && !name.contains('.') {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// List only custom `[model_providers.<id>]` sections explicitly defined in ~/.codex/config.toml.
+pub fn codex_custom_providers() -> Vec<String> {
+    let toml = codex_config_toml();
+    let mut out = Vec::new();
+    for line in toml.lines() {
+        if let Some(name) = parse_provider_section_header(line) {
+            if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&name)) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
 /// List all model providers configured in ~/.codex/config.toml ([model_providers.<id>]) plus active/openai.
 pub fn codex_configured_providers() -> Vec<String> {
     let toml = codex_config_toml();
@@ -161,17 +214,492 @@ pub fn codex_configured_providers() -> Vec<String> {
     push_unique(&codex_default_provider());
     push_unique("openai");
     for line in toml.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("[model_providers.") {
-            if let Some(end) = rest.find(']') {
-                let name = rest[..end].trim().trim_matches('"').trim_matches('\'');
-                if !name.contains('.') {
-                    push_unique(name);
-                }
-            }
+        if let Some(name) = parse_provider_section_header(line) {
+            push_unique(&name);
         }
     }
     out
+}
+
+pub fn validate_provider_id(raw: &str) -> Result<String, String> {
+    let id = raw.trim();
+    if id.is_empty() {
+        return Err("请填写供应商 ID（例如 myapi、openrouter）".into());
+    }
+    if id.len() > 48 {
+        return Err("供应商 ID 长度不能超过 48 个字符".into());
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("供应商 ID 仅支持英文字母、数字、下划线(_)和连字符(-)".into());
+    }
+    Ok(id.to_string())
+}
+
+pub fn parse_provider_from_toml(toml: &str, id: &str) -> Option<CodexProviderSpec> {
+    let target = id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let mut matched_id: Option<String> = None;
+    for line in toml.lines() {
+        if let Some(sec_id) = parse_provider_section_header(line) {
+            if sec_id.eq_ignore_ascii_case(target) {
+                matched_id = Some(sec_id);
+                break;
+            }
+        }
+    }
+    let sec_id = matched_id?;
+    let section = format!("model_providers.{}", sec_id);
+    Some(CodexProviderSpec {
+        id: sec_id.clone(),
+        name: read_toml_string(toml, Some(&section), "name").unwrap_or(sec_id),
+        base_url: read_toml_string(toml, Some(&section), "base_url").unwrap_or_default(),
+        wire_api: read_toml_string(toml, Some(&section), "wire_api")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "responses".into()),
+        bearer_token: read_toml_string(toml, Some(&section), "experimental_bearer_token")
+            .unwrap_or_default(),
+        env_key: read_toml_string(toml, Some(&section), "env_key").unwrap_or_default(),
+    })
+}
+
+pub fn read_codex_provider(id: &str) -> Option<CodexProviderSpec> {
+    parse_provider_from_toml(&codex_config_toml(), id)
+}
+
+fn is_toml_section_header(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('[') && !t.starts_with('#') && t.contains(']')
+}
+
+fn build_provider_section_lines(
+    spec: &CodexProviderSpec,
+    extra_lines: &[String],
+) -> Result<Vec<String>, String> {
+    let id = validate_provider_id(&spec.id)?;
+    let base_url = spec.base_url.trim();
+    if !(base_url.starts_with("http://") || base_url.starts_with("https://"))
+        || extract_url_host(base_url).is_none()
+    {
+        return Err("Base URL 必须以 http:// 或 https:// 开头并包含有效主机名".into());
+    }
+    let name = if spec.name.trim().is_empty() {
+        id.as_str()
+    } else {
+        spec.name.trim()
+    };
+    let wire_api = match spec.wire_api.trim() {
+        "" => "responses",
+        other => other,
+    };
+    let bearer = spec.bearer_token.trim();
+    let env_key = spec.env_key.trim();
+    if !env_key.is_empty()
+        && !env_key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err("环境变量名仅支持英文字母、数字和下划线（如 DEEPSEEK_API_KEY）".into());
+    }
+
+    let mut lines = vec![
+        format!("[model_providers.{}]", id),
+        format!("name = {}", quote_json_str(name)),
+        format!("base_url = {}", quote_json_str(base_url)),
+        format!("wire_api = {}", quote_json_str(wire_api)),
+    ];
+    if !bearer.is_empty() {
+        lines.push(format!(
+            "experimental_bearer_token = {}",
+            quote_json_str(bearer)
+        ));
+    } else if !env_key.is_empty() {
+        lines.push(format!("env_key = {}", quote_json_str(env_key)));
+    }
+    for extra in extra_lines {
+        lines.push(extra.clone());
+    }
+    Ok(lines)
+}
+
+pub fn upsert_provider_in_toml(toml: &str, spec: &CodexProviderSpec) -> Result<String, String> {
+    let target_id = validate_provider_id(&spec.id)?;
+    let eol = if toml.contains("\r\n") { "\r\n" } else { "\n" };
+    let orig_lines: Vec<&str> = toml.lines().collect();
+
+    let mut sec_start: Option<usize> = None;
+    let mut sec_end: usize = orig_lines.len();
+    for (i, line) in orig_lines.iter().enumerate() {
+        if sec_start.is_some() {
+            if is_toml_section_header(line) {
+                sec_end = i;
+                break;
+            }
+        } else if let Some(sec_id) = parse_provider_section_header(line) {
+            if sec_id.eq_ignore_ascii_case(&target_id) {
+                sec_start = Some(i);
+            }
+        }
+    }
+
+    let mut extra_lines = Vec::new();
+    if let Some(start) = sec_start {
+        for &line in &orig_lines[start + 1..sec_end] {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let key = t.split_once('=').map(|(k, _)| k.trim()).unwrap_or("");
+            if matches!(
+                key,
+                "name" | "base_url" | "wire_api" | "experimental_bearer_token" | "env_key"
+            ) {
+                continue;
+            }
+            extra_lines.push(line.to_string());
+        }
+    }
+
+    let new_block = build_provider_section_lines(spec, &extra_lines)?;
+    let mut out_lines: Vec<String> = Vec::with_capacity(orig_lines.len() + new_block.len() + 2);
+    if let Some(start) = sec_start {
+        out_lines.extend(orig_lines[..start].iter().map(|s| (*s).to_string()));
+        out_lines.extend(new_block);
+        if sec_end < orig_lines.len() {
+            out_lines.push(String::new());
+            out_lines.extend(orig_lines[sec_end..].iter().map(|s| (*s).to_string()));
+        }
+    } else {
+        out_lines.extend(orig_lines.iter().map(|s| (*s).to_string()));
+        while out_lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+            out_lines.pop();
+        }
+        if !out_lines.is_empty() {
+            out_lines.push(String::new());
+        }
+        out_lines.extend(new_block);
+    }
+
+    let mut rendered = out_lines.join(eol);
+    rendered.push_str(eol);
+    Ok(rendered)
+}
+
+pub fn delete_provider_from_toml(toml: &str, id: &str) -> Result<(String, bool), String> {
+    let target_id = validate_provider_id(id)?;
+    let eol = if toml.contains("\r\n") { "\r\n" } else { "\n" };
+    let orig_lines: Vec<&str> = toml.lines().collect();
+
+    let mut sec_start: Option<usize> = None;
+    let mut sec_end: usize = orig_lines.len();
+    for (i, line) in orig_lines.iter().enumerate() {
+        if sec_start.is_some() {
+            if is_toml_section_header(line) {
+                sec_end = i;
+                break;
+            }
+        } else if let Some(sec_id) = parse_provider_section_header(line) {
+            if sec_id.eq_ignore_ascii_case(&target_id) {
+                sec_start = Some(i);
+            }
+        }
+    }
+    let Some(start) = sec_start else {
+        return Ok((toml.to_string(), false));
+    };
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(orig_lines.len());
+    out_lines.extend(orig_lines[..start].iter().map(|s| (*s).to_string()));
+    while out_lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+        out_lines.pop();
+    }
+    if sec_end < orig_lines.len() {
+        if !out_lines.is_empty() {
+            out_lines.push(String::new());
+        }
+        out_lines.extend(orig_lines[sec_end..].iter().map(|s| (*s).to_string()));
+    }
+    let mut rendered = out_lines.join(eol);
+    if !rendered.is_empty() {
+        rendered.push_str(eol);
+    }
+    Ok((rendered, true))
+}
+
+fn write_codex_config_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("无法创建 .codex 目录: {}", e))?;
+    }
+    let tmp = path.with_extension("toml.deskpilot.tmp");
+    fs::write(&tmp, content).map_err(|e| format!("写入临时配置失败: {}", e))?;
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        fs::write(path, content).map_err(|e| format!("保存 config.toml 失败: {}", e))?;
+    }
+    Ok(())
+}
+
+pub fn save_codex_provider(spec: &CodexProviderSpec) -> Result<(), String> {
+    let path = codex_config_path()
+        .ok_or_else(|| "未找到 USERPROFILE 环境变量，无法定位 ~/.codex/config.toml".to_string())?;
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let updated = upsert_provider_in_toml(&existing, spec)?;
+    write_codex_config_atomic(&path, &updated)
+}
+
+pub fn delete_codex_provider(id: &str) -> Result<bool, String> {
+    let path = codex_config_path()
+        .ok_or_else(|| "未找到 USERPROFILE 环境变量，无法定位 ~/.codex/config.toml".to_string())?;
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let (updated, removed) = delete_provider_from_toml(&existing, id)?;
+    if removed {
+        write_codex_config_atomic(&path, &updated)?;
+    }
+    Ok(removed)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProxyPlan {
+    Direct,
+    UseProxy(Option<String>),
+}
+
+const WININET_REG_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    h == "127.0.0.1" || h == "localhost" || h == "::1" || h.starts_with("127.")
+}
+
+fn extract_url_host(url: &str) -> Option<String> {
+    let s = url.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let after_scheme = match s.find("://") {
+        Some(idx) => &s[idx + 3..],
+        None => s,
+    };
+    let authority = after_scheme.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("").trim();
+    if host_port.is_empty() {
+        return None;
+    }
+    let host = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .map(|end| &host_port[1..end])
+            .unwrap_or(host_port)
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let clean = host.trim().to_ascii_lowercase();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+fn codex_provider_host(provider: &str) -> Option<String> {
+    let p = provider.trim();
+    if p.is_empty() {
+        return None;
+    }
+    let toml = codex_config_toml();
+    let section = format!("model_providers.{}", p);
+    let base_url = read_toml_string(&toml, Some(&section), "base_url")?;
+    extract_url_host(&base_url)
+}
+
+fn normalize_proxy_url(raw: &str, default_scheme: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(idx) = s.find("://") {
+        let scheme = s[..idx].trim();
+        let rest = s[idx + 3..].trim();
+        if scheme.is_empty() || rest.is_empty() {
+            return None;
+        }
+        return Some(s.to_string());
+    }
+    Some(format!("{}://{}", default_scheme, s))
+}
+
+/// Parse Windows WinINET ProxyServer value (single "host:port" or protocol-split
+/// "http=...;https=...;socks=...") into a proxy URL with scheme.
+fn parse_proxy_server(proxy_server: &str) -> Option<String> {
+    let raw = proxy_server.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw.contains('=') {
+        return normalize_proxy_url(raw, "http");
+    }
+    let mut https_val: Option<&str> = None;
+    let mut http_val: Option<&str> = None;
+    let mut socks_val: Option<&str> = None;
+    for part in raw.split(';') {
+        let item = part.trim();
+        if let Some((proto, addr)) = item.split_once('=') {
+            let k = proto.trim().to_ascii_lowercase();
+            let v = addr.trim();
+            if v.is_empty() {
+                continue;
+            }
+            match k.as_str() {
+                "https" => https_val = Some(v),
+                "http" => http_val = Some(v),
+                "socks" => socks_val = Some(v),
+                _ => {}
+            }
+        }
+    }
+    if let Some(v) = https_val {
+        if let Some(u) = normalize_proxy_url(v, "http") {
+            return Some(u);
+        }
+    }
+    if let Some(v) = http_val {
+        if let Some(u) = normalize_proxy_url(v, "http") {
+            return Some(u);
+        }
+    }
+    if let Some(v) = socks_val {
+        if let Some(u) = normalize_proxy_url(v, "socks5") {
+            return Some(u);
+        }
+    }
+    None
+}
+
+fn host_matches_bypass_rules(host: &str, rules: &str) -> bool {
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if h.is_empty() || rules.trim().is_empty() {
+        return false;
+    }
+    for raw_rule in rules.split(&[',', ';'][..]) {
+        let mut rule = raw_rule.trim().to_ascii_lowercase();
+        if rule.is_empty() {
+            continue;
+        }
+        if rule == "*" {
+            return true;
+        }
+        if rule == "<local>" {
+            if !h.contains('.') || h == "localhost" {
+                return true;
+            }
+            continue;
+        }
+        if !rule.starts_with('[') && rule.matches(':').count() == 1 {
+            if let Some((r_host, _)) = rule.split_once(':') {
+                rule = r_host.trim().to_string();
+            }
+        }
+        if rule.is_empty() {
+            continue;
+        }
+        if rule == h {
+            return true;
+        }
+        if let Some(rest) = rule.strip_prefix("*.") {
+            if h == rest || h.ends_with(&format!(".{}", rest)) {
+                return true;
+            }
+        } else if let Some(rest) = rule.strip_prefix('.') {
+            if h == rest || h.ends_with(&rule) {
+                return true;
+            }
+        } else if let Some(prefix) = rule.strip_suffix('*') {
+            if !prefix.is_empty() && h.starts_with(prefix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_wininet_proxy(
+    proxy_enable: Option<u32>,
+    proxy_server: Option<&str>,
+    proxy_override: Option<&str>,
+    target_host: Option<&str>,
+) -> Option<String> {
+    if proxy_enable != Some(1) {
+        return None;
+    }
+    if let (Some(h), Some(ov)) = (target_host, proxy_override) {
+        if host_matches_bypass_rules(h, ov) {
+            return None;
+        }
+    }
+    proxy_server.and_then(parse_proxy_server)
+}
+
+fn detect_proxy_from_env_with<F>(target_host: Option<&str>, get_var: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(h) = target_host {
+        if let Some(no_proxy) = get_var("NO_PROXY").or_else(|| get_var("no_proxy")) {
+            if host_matches_bypass_rules(h, &no_proxy) {
+                return None;
+            }
+        }
+    }
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Some(val) = get_var(key) {
+            if let Some(url) = normalize_proxy_url(&val, "http") {
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
+fn detect_windows_system_proxy(target_host: Option<&str>) -> Option<String> {
+    let enable = crate::win32::reg_read_hkcu_dword(WININET_REG_PATH, "ProxyEnable");
+    let server = crate::win32::reg_read_hkcu_string(WININET_REG_PATH, "ProxyServer");
+    let override_str = crate::win32::reg_read_hkcu_string(WININET_REG_PATH, "ProxyOverride");
+    resolve_wininet_proxy(
+        enable,
+        server.as_deref(),
+        override_str.as_deref(),
+        target_host,
+    )
+}
+
+fn detect_runtime_proxy(target_host: Option<&str>) -> Option<String> {
+    if let Some(h) = target_host {
+        if is_loopback_host(h) {
+            return None;
+        }
+        if let Some(no_proxy) = std::env::var("NO_PROXY")
+            .ok()
+            .or_else(|| std::env::var("no_proxy").ok())
+        {
+            if host_matches_bypass_rules(h, &no_proxy) {
+                return None;
+            }
+        }
+    }
+    if let Some(env_proxy) = detect_proxy_from_env_with(target_host, |k| std::env::var(k).ok()) {
+        return Some(env_proxy);
+    }
+    detect_windows_system_proxy(target_host)
 }
 
 fn resolve_codex_binary(explicit: &str) -> Option<String> {
@@ -307,6 +835,42 @@ fn resolve_turn_effort(configured: &str, user_text: &str, prev_effort: &str) -> 
     "low".into()
 }
 
+const DRAW_HINT: &str = "画图说明：用户要求在屏幕标注、指给他看、画示意图或图解时，用原生画笔，无需移动鼠标或打开画图软件。指定在其它应用作画时遵从用户。示例 await dp.run({kind:'draw',target:'screen',items:[{type:'arrow',x:280,y:300,x2:480,y2:500,color:'#EC385B'},{type:'text',x:220,y:240,text:'点击这里'}]})。screen 在主屏圈点，canvas 在独立白板画图，可加 title。两者均为各自区域的 0..1000 坐标。items 按顺序叠加，默认替换当前页，追加用 append:true。line/arrow/ellipse/rect/card/arc 用 x,y,x2,y2 两角或端点，arc 加 start,sweep 角度；pen 用 points:[[x,y],...]；text/number 用 x,y,text。可选 color、fill 为 #RRGGBB，width 为 1..24，文字 size 为 12..48。保持文字简短且不遮目标，结合返回图校正。target:'hide' 收起。用户自己的笔迹是视觉参考，未要求时勿清除。讲解时给每组第一笔加 say（一句简短口语说明，公式用自然语言），也可在不同 item 上分别写 say。讲解文字显示与合成由本机控制，勿另行调用音频工具。默认不写 mode，只标记位置时保持简洁。";
+const STEP_HINT: &str = "交互式画图优先：复杂图解先用独立的一次 node_repl 调用交付首个有意义的小步骤（标题和第一条线，或第一个圈），不要先写完整脚本或等待全图。每个知识点一次调用，后续保持同一 target 并 append:true。中间批用 await dp.run({kind:'draw',target:'canvas',append:true,say:'斜率从零变为正值，所以这里出现向上的跳变。',items:[...]},{image:false})，最后一批正常回图。绘制在后台按笔播放，回图可能只到途中，不要为此重复画或清空。";
+const INSTANT_HINT: &str = "一次显示：同一幅图的全部图形放在一次 dp.run 的同一个 draw 的 items 里，一次交付完整画面。需要讲解时在各组第一笔上分别写 say。";
+
+fn drawing_intent(text: &str, visible: bool) -> (bool, Option<bool>, Option<bool>) {
+    let lower = text.to_ascii_lowercase();
+    let has = |terms: &[&str]| terms.iter().any(|k| lower.contains(k));
+    let instant = if has(&["一步到位", "一次显示", "一次性", "全部显示", "直接显示", "不要逐笔", "不用逐笔", "一口气画", "一次画完", "即时标注"]) {
+        Some(true)
+    } else if has(&["逐笔", "逐步", "一步步", "一步一步", "一笔", "边画边", "分步", "慢慢画"]) {
+        Some(false)
+    } else { None };
+    let voice = if has(&["静音", "不要语音", "不用语音", "别说话", "不要讲解", "不用讲解", "无声", "只画", "关闭语音"]) {
+        Some(false)
+    } else if has(&["语音讲解", "边画边讲", "边讲边画", "边标边讲", "朗读", "语音解说", "配音讲"]) {
+        Some(true)
+    } else { None };
+    let drawing = !has(&["取消标注", "关闭标注", "收起标注", "清空标注", "清除标注", "打开画图软件"]) &&
+        (has(&["画图", "画出", "画个", "画一", "画上", "画布", "画张", "标注", "图解", "示意", "圈出", "圈起来",
+        "箭头", "指给", "指一下", "标出", "绘制", "图示", "标记", "白板", "draw ", "annotat", "diagram", "边画",
+        "逐笔", "一笔笔", "边标边讲"]) || (visible && has(&["一次显示", "一步到位", "讲解", "这张图", "重画", "接着画", "继续画"])));
+    (drawing, instant, voice)
+}
+
+fn drawing_hint(text: &str, bootstrapped: bool, visible: bool) -> String {
+    let (drawing, instant, _) = drawing_intent(text, visible);
+    let wants_ink = drawing || text.contains('画') || text.contains("讲解");
+    if !bootstrapped || wants_ink || visible {
+        let note = if visible { "当前画面包含 DeskPilot 图层，标注不属于底层应用，勿点击标注本身。需要操作被画布挡住的窗口时先收起画布。" } else { "" };
+        let mode = if instant.unwrap_or_else(crate::ui::ink::default_instant) { INSTANT_HINT } else { STEP_HINT };
+        format!("\n[可用工具] {note}{DRAW_HINT}\n{mode}")
+    } else {
+        String::new()
+    }
+}
+
 fn bootstrap_hint(app_dir: &Path) -> String {
     let client_uri = path_to_file_uri(&app_dir.join("deskpilot-client.mjs"));
     format!(
@@ -315,13 +879,15 @@ fn bootstrap_hint(app_dir: &Path) -> String {
 2. 键鼠接口（严格使用 0..1000 归一化坐标，非像素坐标）：\n\
    - 批量连招：`nodeRepl.write(JSON.stringify(await dp.run([{{kind:'click',x:500,y:500}},{{kind:'wait',seconds:0.15}},{{kind:'type',text:'...'}},{{kind:'key',keys:'enter'}}])))`（默认回传动作后最新画面，把连续确定动作尽量合并进单次 `dp.run`，减少往返次数）\n\
    - 支持动作 kind：`click`/`double_click`/`right_click`/`move`(x,y)、`drag`(x,y,x2,y2)、`scroll`(x,y,delta)、`key`(keys)、`type`(text)、`wait`(seconds)（另有单步简写 `dp.click/dclick/rclick/move/drag/scroll/key/type/wait`）；纯问答/确认类消息（如“你好”“听到吗”）直接文字回复，无需先调用 `dp.status()`\n\
-   - 画面策略：常规动作由 `dp.run` 默认带回最新画面，无需额外调用 `dp.screen()`；仅在同一次脚本内有多段连续笔画/按键时对中间段用 `{{ image: false }}`，末尾仍需看图确认；耗时超长工具期间后台才会自动补帧。\n\
+   - 画面策略：常规动作由 `dp.run` 默认带回最新画面，无需额外调用 `dp.screen()`；仅在同一次脚本内有多段连续笔画/按键时对中间段用 `{{ image: false }}`，末尾仍需看图确认；动作或前台窗口变化后后台按帧差自动补帧（静止不重复注入）。\n\
+   - 高清/动态观察：小字或小按钮看不清时用 `await dp.roi(x, y)`（省略坐标则以当前光标为中心，返回原分辨率局部放大图与 `roi_bounds_norm`，可加 `{{ overview: true }}` 同时带回低清全局图）；观察动画、进度条或加载过程用 `await dp.burst({{ frames: 4, duration_ms: 500 }})`（本地拼成 1 张 2×2 带时间戳网格图）。\n\
 3. 少想多做与最优路径：能直接点击/快捷键完成的可见界面操作立即执行，不要反复犹豫或写多余脚本；复杂工程任务（Blender 3D 建模、代码/脚本、批量文件处理）优先选用当前已启用的专用 MCP（如 `blender`）或脚本完成核心构建，再用画面/键鼠核验；若用户明确要求键鼠操作则严格遵守。\n\
 4. 闭环与防死循环纪律：\n\
    - 绝不能只打开软件或做 1 步就草率结束；必须完成用户要求的主体内容并看图核验，做完即停。\n\
    - 同一界面操作连续 2 次无效立即换路径（快捷键/菜单/脚本）；连续 3 轮无实质进展立即停止并用 1 句话汇报卡点。\n\
    - 收到用户中途追问或催促（如“在干嘛”“完成了吗”）时，优先在当前步骤收尾并直接简短回复现状。\n\
-5. 静默精简：执行期间禁止旁白/计划；完成后仅用 1 句极简中文汇报最终结果（≤35 字，无 Markdown/列表/客套）；禁止调用 `@oai/sky`。\n\n\
+5. 本地长期记忆（跨会话持久化，免重查攻略）：可用 `await dp.memList()`、`await dp.memRead('games/游戏名')`、`await dp.memSave('games/游戏名', md, {{ mode: 'append' }})`（分类支持 `global`/`games/*`/`apps/*`/`topics/*`）；凡新学到游戏键位、Boss 招式攻略或用户固定习惯，顺手精炼写入对应记忆，下次新会话会自动载入。\n\
+6. 静默精简：执行期间禁止旁白/计划；完成后仅用 1 句极简中文汇报最终结果（≤35 字，无 Markdown/列表/客套）；禁止调用 `@oai/sky`。\n\n\
 立即执行用户指令：",
         client_uri
     )
@@ -337,6 +903,22 @@ pub fn is_stop_phrase(text: &str) -> bool {
         low.as_str(),
         "stop" | "/stop" | "ok stop" | "stop now" | "停止" | "停" | "停下" | "别动" | "终止" | "取消"
     )
+}
+
+pub fn is_barge_in_redirect(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    const ZH_PREFIXES: &[&str] = &[
+        "不对", "不是", "别", "不要", "不用", "算了", "换成", "换个", "改成", "改一下", "重新", "取消",
+    ];
+    if ZH_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+        return true;
+    }
+    const EN_PREFIXES: &[&str] = &["no ", "wait ", "nevermind", "cancel ", "instead "];
+    EN_PREFIXES.iter().any(|p| low.starts_with(p))
 }
 
 struct PendingWaiter {
@@ -395,6 +977,7 @@ struct SessionInner {
     last_started_turn_id: Option<String>,
     bootstrapped: bool,
     last_effort: String,
+    injected_memories: Vec<String>,
     stderr_tail: Vec<String>,
 }
 
@@ -402,6 +985,8 @@ pub struct CodexBridge {
     app_dir: PathBuf,
     config: Mutex<BridgeConfig>,
     available_models: Mutex<Vec<String>>,
+    active_plugins: Mutex<Vec<String>>,
+    pending_resume_thread_id: Mutex<Option<String>>,
     on_event: EventCb,
     running: AtomicBool,
     shutting_down: AtomicBool,
@@ -412,6 +997,7 @@ pub struct CodexBridge {
     active_tools: AtomicUsize,
     ans_commentary: AtomicBool,
     compacting: AtomicBool,
+    node_repl_dead: AtomicBool,
     pending_voice: Mutex<VecDeque<PendingVoice>>,
     flush_scheduled: AtomicBool,
     #[cfg(test)]
@@ -429,8 +1015,164 @@ pub struct CodexBridge {
 /// Compact the thread once accumulated frames grow context by this delta above Turn-1 baseline.
 const CTX_ROTATE_DELTA: usize = 36_000;
 const CTX_ROTATE_FLOOR: usize = 96_000;
-/// Upper bound of live frames injected during genuinely long-running tool calls (8s cadence).
+/// Upper bound of live frames injected during genuinely long-running tool calls.
 const MAX_TURN_FRAMES: u32 = 16;
+/// Minimum interval between action/window-triggered live frame injections (debounce).
+const LIVE_MIN_TRIGGER_GAP_MS: u64 = 1200;
+/// Periodic fallback interval while a tool stays active with no explicit trigger.
+const LIVE_PERIOD_MS: u64 = 8000;
+
+/// Decide whether `feed_live_frames` should run a frame-diff check right now.
+fn live_frame_trigger_reason(
+    pending_action: bool,
+    pending_window: bool,
+    active_tool_ms: u64,
+    since_last_inject_ms: u64,
+) -> Option<&'static str> {
+    if since_last_inject_ms >= LIVE_MIN_TRIGGER_GAP_MS {
+        if pending_action {
+            return Some("action");
+        }
+        if pending_window {
+            return Some("window");
+        }
+    }
+    if active_tool_ms >= LIVE_PERIOD_MS {
+        return Some("periodic");
+    }
+    None
+}
+/// Non-conflicting plugins that DeskPilot can enable on demand (zero-plugin fast mode by default).
+const ON_DEMAND_PLUGIN_SPECS: &[(&str, &[&str], &[&str], &[&str])] = &[
+    (
+        "pdf",
+        &["pdf@openai-primary-runtime"],
+        &["@pdf"],
+        &["pdf", ".pdf"],
+    ),
+    (
+        "documents",
+        &["documents@openai-primary-runtime"],
+        &["@documents", "@word", "@docx"],
+        &[".docx", "docx", "word文档", "写word", "生成word", "编辑word", "排版文档", "写合同", "做简历"],
+    ),
+    (
+        "spreadsheets",
+        &["spreadsheets@openai-primary-runtime"],
+        &["@spreadsheets", "@excel", "@xlsx"],
+        &[".xlsx", "xlsx", ".xls", "excel", "电子表格", "做表格", "生成表格", "数据透视表"],
+    ),
+    (
+        "presentations",
+        &["presentations@openai-primary-runtime"],
+        &["@presentations", "@ppt", "@pptx"],
+        &[".pptx", "pptx", "ppt", "幻灯片", "演示文稿", "powerpoint"],
+    ),
+    (
+        "browser",
+        &["browser@openai-bundled", "chrome@openai-bundled"],
+        &["@browser", "@chrome"],
+        &["浏览器插件", "chrome插件", "browser插件", "抓取网页", "网页抓取"],
+    ),
+    (
+        "visualize",
+        &["visualize@openai-bundled"],
+        &["@visualize"],
+        &["visualize", "数据可视化", "交互图表", "统计图表"],
+    ),
+    (
+        "frontend-design",
+        &["frontend-design@claude-plugins-official"],
+        &["@frontend-design"],
+        &["frontend-design", "前端设计", "落地页", "landing page"],
+    ),
+    (
+        "microsoft-docs",
+        &["microsoft-docs@claude-plugins-official"],
+        &["@microsoft-docs", "@msdocs"],
+        &["microsoft-docs", "微软文档", "msdocs", "azure文档", "win32文档"],
+    ),
+    (
+        "mcp-server-dev",
+        &["mcp-server-dev@claude-plugins-official"],
+        &["@mcp-server-dev"],
+        &["mcp-server-dev", "开发mcp", "写mcp"],
+    ),
+    (
+        "template-creator",
+        &["template-creator@openai-primary-runtime"],
+        &["@template-creator"],
+        &["template-creator", "创建模板", "制作模板"],
+    ),
+    (
+        "plan",
+        &["plan@openai-bundled"],
+        &["@plan"],
+        &[],
+    ),
+    (
+        "codex-app-tools",
+        &["codex-app-tools@openai-bundled"],
+        &["@codex-app-tools"],
+        &[],
+    ),
+    (
+        "superpowers",
+        &["superpowers@claude-plugins-official"],
+        &["@superpowers"],
+        &[],
+    ),
+    (
+        "security-guidance",
+        &["security-guidance@claude-plugins-official"],
+        &["@security-guidance"],
+        &[],
+    ),
+];
+
+/// Always disabled to prevent ChatGPT native CUA overlay/control conflicts.
+const BLOCKED_CONFLICT_PLUGINS: &[&str] = &[
+    "computer-use@openai-bundled",
+    "unified-computer-use@openai-bundled",
+];
+
+/// Resolve which non-conflicting plugins should be loaded on demand for `user_text`.
+/// Returns `(plugin_ids, explicit_reset)` where `explicit_reset` switches back to zero-plugin fast mode.
+fn resolve_on_demand_plugins(user_text: &str) -> (Vec<String>, bool) {
+    let low = user_text.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return (Vec::new(), false);
+    }
+    const RESET_KW: &[&str] = &[
+        "@no-plugins",
+        "@no-plugin",
+        "关闭插件",
+        "禁用插件",
+        "退出插件模式",
+        "零插件模式",
+    ];
+    if RESET_KW.iter().any(|k| low.contains(k)) {
+        return (Vec::new(), true);
+    }
+    let mut out: Vec<String> = Vec::new();
+    for &(_alias, ids, tags, kws) in ON_DEMAND_PLUGIN_SPECS {
+        let matched = tags.iter().any(|t| low.contains(t)) || kws.iter().any(|k| low.contains(k));
+        if matched {
+            for &id in ids {
+                if !BLOCKED_CONFLICT_PLUGINS.contains(&id) && !out.iter().any(|x| x == id) {
+                    out.push(id.to_string());
+                }
+            }
+        }
+    }
+    out.sort();
+    (out, false)
+}
+
+fn short_plugin_label(id: &str) -> &str {
+    id.split('@').next().unwrap_or(id)
+}
+
 /// Only the most recent voice follow-ups are kept while compaction/turn-end blocks steering.
 const MAX_PENDING_VOICE: usize = 3;
 /// Safety bound for the deferred voice flush waiter.
@@ -448,12 +1190,43 @@ fn is_tool_item(itype: &str) -> bool {
     )
 }
 
+/// Detect whether an `item/completed` payload represents a dead `node_repl` MCP transport
+/// (e.g. `node_repl.exe` exited/crashed and Codex reports `Transport closed`).
+fn is_node_repl_transport_closed(item: &Json) -> bool {
+    let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if itype != "mcpToolCall" {
+        return false;
+    }
+    let server = item.get("server").and_then(|v| v.as_str()).unwrap_or("");
+    if !server.eq_ignore_ascii_case("node_repl") {
+        return false;
+    }
+    let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    let err_msg = item
+        .get("error")
+        .and_then(|e| {
+            e.get("message")
+                .and_then(|m| m.as_str())
+                .or_else(|| e.as_str())
+        })
+        .or_else(|| item.get("result").and_then(|r| r.as_str()))
+        .or_else(|| item.get("output").and_then(|o| o.as_str()))
+        .unwrap_or("");
+    if !status.eq_ignore_ascii_case("failed") && item.get("error").is_none() {
+        return false;
+    }
+    let low = err_msg.to_ascii_lowercase();
+    low.contains("transport closed") || low.contains("broken pipe") || low.contains("channel closed")
+}
+
 impl CodexBridge {
     pub fn new(app_dir: PathBuf, config: BridgeConfig, on_event: EventCb) -> Arc<Self> {
         Arc::new(Self {
             app_dir,
             config: Mutex::new(config),
             available_models: Mutex::new(Vec::new()),
+            active_plugins: Mutex::new(Vec::new()),
+            pending_resume_thread_id: Mutex::new(None),
             on_event,
             running: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
@@ -464,6 +1237,7 @@ impl CodexBridge {
             active_tools: AtomicUsize::new(0),
             ans_commentary: AtomicBool::new(false),
             compacting: AtomicBool::new(false),
+            node_repl_dead: AtomicBool::new(false),
             pending_voice: Mutex::new(VecDeque::new()),
             flush_scheduled: AtomicBool::new(false),
             #[cfg(test)]
@@ -484,6 +1258,7 @@ impl CodexBridge {
                 last_started_turn_id: None,
                 bootstrapped: false,
                 last_effort: String::new(),
+                injected_memories: Vec::new(),
                 stderr_tail: Vec::new(),
             }),
             pending: Arc::new(Mutex::new(HashMap::new())),
@@ -621,10 +1396,26 @@ impl CodexBridge {
     }
 
     pub fn update_config(self: &Arc<Self>, new_cfg: BridgeConfig) {
+        let old_cfg = self.config();
         new_cfg.save(&self.app_dir);
-        *self.config.lock().unwrap() = new_cfg;
-        self.close_process();
-        self.warmup();
+        *self.config.lock().unwrap() = new_cfg.clone();
+        let needs_restart = old_cfg.engine != new_cfg.engine
+            || old_cfg.model_provider != new_cfg.model_provider
+            || old_cfg.model != new_cfg.model
+            || old_cfg.binary != new_cfg.binary
+            || old_cfg.workdir != new_cfg.workdir
+            || old_cfg.custom_cmd != new_cfg.custom_cmd;
+        if needs_restart {
+            self.close_process();
+            self.warmup();
+        } else {
+            let lbl = new_cfg.active_label();
+            self.log_line(&format!("⚙ 已切换思考挡位（保留当前会话上下文）：{}", lbl));
+            (self.on_event)(BridgeEvent::Status {
+                state: "ready".into(),
+                text: format!("就绪 · {}", lbl),
+            });
+        }
     }
 
     pub fn log_line(&self, text: &str) {
@@ -669,7 +1460,7 @@ impl CodexBridge {
         });
     }
 
-    fn build_cmd(&self) -> Result<(String, Vec<String>, String, bool), String> {
+    fn build_cmd(&self) -> Result<(String, Vec<String>, String, ProxyPlan), String> {
         let cfg = self.config();
         let bin = resolve_codex_binary(&cfg.binary)
             .ok_or_else(|| "未找到本机 codex.exe，请右键打开设置指定路径。".to_string())?;
@@ -713,66 +1504,65 @@ impl CodexBridge {
         } else {
             cfg.model.trim().to_string()
         };
-        let mut bypass_proxy = false;
-        if eff_provider.eq_ignore_ascii_case("deepseek")
+        let proxy_plan = if eff_provider.eq_ignore_ascii_case("deepseek")
             || eff_model.to_ascii_lowercase().starts_with("deepseek")
         {
             // DeepSeek v1/responses reports a ~200k+ fixed baseline; Codex's 258.4k fallback
             // leaves <30k headroom and causes auto-compaction every ~3 minutes.
             // Also force direct domestic connection so Windows system proxy never detours
             // api.deepseek.com to overseas CloudFront POPs.
-            bypass_proxy = true;
             args.push("-c".into());
             args.push("model_context_window=1000000".into());
             args.push("-c".into());
             args.push("model_auto_compact_token_limit=380000".into());
             args.push("-c".into());
             args.push("features.respect_system_proxy=false".into());
+            ProxyPlan::Direct
         } else if eff_provider.eq_ignore_ascii_case("basalt")
             || eff_model.to_ascii_lowercase().contains("qwen4")
         {
             // Match local Basalt Qwen4 agent-runtime.json (max-context: 409600) and bypass proxy for localhost
-            bypass_proxy = true;
             args.push("-c".into());
             args.push("model_context_window=409600".into());
             args.push("-c".into());
             args.push("model_auto_compact_token_limit=320000".into());
             args.push("-c".into());
             args.push("features.respect_system_proxy=false".into());
-        }
+            ProxyPlan::Direct
+        } else {
+            let target_host = codex_provider_host(&eff_provider);
+            if target_host.as_deref().map(is_loopback_host).unwrap_or(false) {
+                args.push("-c".into());
+                args.push("features.respect_system_proxy=false".into());
+                ProxyPlan::Direct
+            } else {
+                args.push("-c".into());
+                args.push("features.respect_system_proxy=true".into());
+                ProxyPlan::UseProxy(detect_runtime_proxy(target_host.as_deref()))
+            }
+        };
 
-        let overrides = [
+        let active_plugins = self.active_plugins.lock().unwrap().clone();
+        let plugins_enabled = !active_plugins.is_empty();
+        let browser_plugin_active = active_plugins
+            .iter()
+            .any(|p| p == "browser@openai-bundled" || p == "chrome@openai-bundled");
+
+        let base_overrides = [
             "notify=[]",
             "model_verbosity=\"low\"",
             "features.memories=false",
-            "features.plugins=false",
+            if plugins_enabled { "features.plugins=true" } else { "features.plugins=false" },
             "features.hooks=false",
             "features.apps=false",
             "features.goals=false",
-            "features.browser_use=false",
+            if browser_plugin_active { "features.browser_use=true" } else { "features.browser_use=false" },
             "features.computer_use=false",
             "features.in_app_browser=false",
             "features.in_app_voice=false",
             "features.in_app_dictation=false",
             "features.mcp_lazy_stdio_startup=true",
             "features.omit_skill_descriptions=true",
-            "plugins.\"superpowers@claude-plugins-official\".enabled=false",
-            "plugins.\"frontend-design@claude-plugins-official\".enabled=false",
-            "plugins.\"mcp-server-dev@claude-plugins-official\".enabled=false",
-            "plugins.\"microsoft-docs@claude-plugins-official\".enabled=false",
-            "plugins.\"security-guidance@claude-plugins-official\".enabled=false",
-            "plugins.\"plan@openai-bundled\".enabled=false",
-            "plugins.\"browser@openai-bundled\".enabled=false",
-            "plugins.\"chrome@openai-bundled\".enabled=false",
-            "plugins.\"computer-use@openai-bundled\".enabled=false",
-            "plugins.\"unified-computer-use@openai-bundled\".enabled=false",
-            "plugins.\"visualize@openai-bundled\".enabled=false",
-            "plugins.\"codex-app-tools@openai-bundled\".enabled=false",
-            "plugins.\"documents@openai-primary-runtime\".enabled=false",
-            "plugins.\"pdf@openai-primary-runtime\".enabled=false",
-            "plugins.\"spreadsheets@openai-primary-runtime\".enabled=false",
-            "plugins.\"presentations@openai-primary-runtime\".enabled=false",
-            "plugins.\"template-creator@openai-primary-runtime\".enabled=false",
             "mcp_servers.node_repl.enabled=true",
             "mcp_servers.dsh_next_cua.enabled=false",
             "mcp_servers.windows-mcp.enabled=false",
@@ -781,9 +1571,20 @@ impl CodexBridge {
             "mcp_servers.argus.enabled=false",
             "mcp_servers.fetch.enabled=false",
         ];
-        for ov in overrides {
+        for ov in base_overrides {
             args.push("-c".into());
             args.push(ov.into());
+        }
+        for &blocked in BLOCKED_CONFLICT_PLUGINS {
+            args.push("-c".into());
+            args.push(format!("plugins.\"{}\".enabled=false", blocked));
+        }
+        for &(_alias, ids, _tags, _kws) in ON_DEMAND_PLUGIN_SPECS {
+            for &pid in ids {
+                let on = active_plugins.iter().any(|p| p == pid);
+                args.push("-c".into());
+                args.push(format!("plugins.\"{}\".enabled={}", pid, if on { "true" } else { "false" }));
+            }
         }
 
         // Inject DeskPilot trusted service & code path (explicitly drop `sky` so zero ChatGPT overlay)
@@ -822,7 +1623,21 @@ impl CodexBridge {
             ));
 
             let svc_posix = svc_path.to_string_lossy().replace('\\', "/");
-            let svc_map = Json::obj(vec![("deskpilot", Json::Str(svc_posix))]).to_string_compact();
+            let mut svc_entries = vec![("deskpilot", Json::Str(svc_posix))];
+            if browser_plugin_active {
+                if let Some(orig_svcs) = read_toml_string(
+                    &toml,
+                    Some("mcp_servers.node_repl.env"),
+                    "NODE_REPL_TRUSTED_SERVICES",
+                ) {
+                    if let Ok(parsed) = json::parse(&orig_svcs) {
+                        if let Some(b_path) = parsed.get("browser").and_then(|v| v.as_str()) {
+                            svc_entries.push(("browser", Json::Str(b_path.to_string())));
+                        }
+                    }
+                }
+            }
+            let svc_map = Json::obj(svc_entries).to_string_compact();
             args.push("-c".into());
             args.push(format!(
                 "mcp_servers.node_repl.env.NODE_REPL_TRUSTED_SERVICES={}",
@@ -839,7 +1654,7 @@ impl CodexBridge {
 
         args.push("app-server".into());
         args.push("--stdio".into());
-        Ok((bin, args, workdir, bypass_proxy))
+        Ok((bin, args, workdir, proxy_plan))
     }
 
     fn send_json(&self, obj: &Json) -> Result<(), String> {
@@ -896,7 +1711,7 @@ impl CodexBridge {
 
     pub fn ensure_ready(self: &Arc<Self>) -> Result<(), String> {
         let _start_guard = self.start_lock.lock().unwrap();
-        let need_start = {
+        let mut need_start = {
             let mut sess = self.session.lock().unwrap();
             let alive = sess
                 .child
@@ -905,6 +1720,17 @@ impl CodexBridge {
                 .unwrap_or(false);
             !(alive && sess.initialized && sess.thread_id.is_some())
         };
+        if self.node_repl_dead.load(Ordering::SeqCst) {
+            let cur_tid = self.session.lock().unwrap().thread_id.clone();
+            if let Some(tid) = cur_tid {
+                let mut pend = self.pending_resume_thread_id.lock().unwrap();
+                if pend.is_none() {
+                    *pend = Some(tid);
+                }
+            }
+            self.log_line("♻ 检测到 node_repl 控制通道已断开，正在重启并无缝恢复会话…");
+            need_start = true;
+        }
         if !need_start {
             return Ok(());
         }
@@ -914,7 +1740,7 @@ impl CodexBridge {
 
         self.close_process();
         let my_gen = self.proc_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let (bin, args, workdir, bypass_proxy) = self.build_cmd()?;
+        let (bin, args, workdir, proxy_plan) = self.build_cmd()?;
         let mut cmd = Command::new(&bin);
         cmd.args(&args)
             .current_dir(&workdir)
@@ -922,15 +1748,28 @@ impl CodexBridge {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW);
-        if bypass_proxy {
-            cmd.env_remove("HTTP_PROXY")
-                .env_remove("HTTPS_PROXY")
-                .env_remove("ALL_PROXY")
-                .env_remove("http_proxy")
-                .env_remove("https_proxy")
-                .env_remove("all_proxy")
-                .env("NO_PROXY", "api.deepseek.com,127.0.0.1,localhost")
-                .env("no_proxy", "api.deepseek.com,127.0.0.1,localhost");
+        match proxy_plan {
+            ProxyPlan::Direct => {
+                cmd.env_remove("HTTP_PROXY")
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("ALL_PROXY")
+                    .env_remove("http_proxy")
+                    .env_remove("https_proxy")
+                    .env_remove("all_proxy")
+                    .env("NO_PROXY", "api.deepseek.com,127.0.0.1,localhost")
+                    .env("no_proxy", "api.deepseek.com,127.0.0.1,localhost");
+            }
+            ProxyPlan::UseProxy(Some(url)) => {
+                cmd.env("HTTP_PROXY", &url)
+                    .env("HTTPS_PROXY", &url)
+                    .env("ALL_PROXY", &url)
+                    .env("http_proxy", &url)
+                    .env("https_proxy", &url)
+                    .env("all_proxy", &url)
+                    .env("NO_PROXY", "127.0.0.1,localhost,::1")
+                    .env("no_proxy", "127.0.0.1,localhost,::1");
+            }
+            ProxyPlan::UseProxy(None) => {}
         }
         let mut child = cmd
             .spawn()
@@ -1042,7 +1881,7 @@ impl CodexBridge {
         self.send_json(&Json::obj(vec![("method", Json::Str("initialized".into()))]))?;
         self.session.lock().unwrap().initialized = true;
 
-        // 2. Start thread
+        // 2. Resume requested thread or start a new thread
         let cfg = self.config();
         let mut tparams = Json::obj(vec![
             ("cwd", Json::Str(workdir)),
@@ -1055,11 +1894,42 @@ impl CodexBridge {
         if !cfg.model.trim().is_empty() {
             tparams.insert("model", Json::Str(cfg.model.trim().to_string()));
         }
-        let tres = match self.rpc_call("thread/start", Some(tparams.clone()), Duration::from_secs(25)) {
-            Ok(v) => v,
-            Err(_) => {
-                tparams.insert("sandbox", Json::Str("dangerFullAccess".into()));
-                self.rpc_call("thread/start", Some(tparams), Duration::from_secs(25))?
+
+        let resume_target = self.pending_resume_thread_id.lock().unwrap().take();
+        let mut resumed_ok = false;
+        let tres = if let Some(target_tid) = resume_target {
+            let mut rparams = tparams.clone();
+            rparams.insert("threadId", Json::Str(target_tid.clone()));
+            let attempt = match self.rpc_call("thread/resume", Some(rparams.clone()), Duration::from_secs(25)) {
+                Ok(v) => Ok(v),
+                Err(_) => {
+                    rparams.insert("sandbox", Json::Str("dangerFullAccess".into()));
+                    self.rpc_call("thread/resume", Some(rparams), Duration::from_secs(25))
+                }
+            };
+            match attempt {
+                Ok(v) => {
+                    resumed_ok = true;
+                    v
+                }
+                Err(err) => {
+                    self.log_line(&format!("⚠ 恢复会话 {} 失败（{}），已自动回退新建会话", target_tid, err));
+                    match self.rpc_call("thread/start", Some(tparams.clone()), Duration::from_secs(25)) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            tparams.insert("sandbox", Json::Str("dangerFullAccess".into()));
+                            self.rpc_call("thread/start", Some(tparams), Duration::from_secs(25))?
+                        }
+                    }
+                }
+            }
+        } else {
+            match self.rpc_call("thread/start", Some(tparams.clone()), Duration::from_secs(25)) {
+                Ok(v) => v,
+                Err(_) => {
+                    tparams.insert("sandbox", Json::Str("dangerFullAccess".into()));
+                    self.rpc_call("thread/start", Some(tparams), Duration::from_secs(25))?
+                }
             }
         };
         let tid = tres
@@ -1068,10 +1938,15 @@ impl CodexBridge {
             .and_then(|x| x.as_str())
             .ok_or_else(|| "thread/start 未返回 thread.id".to_string())?
             .to_string();
+        crate::memory::record_session_id(&self.app_dir, &tid, &cfg.active_label());
+        if resumed_ok {
+            self.log_line(&format!("♻ 已成功恢复历史会话：{}", tid));
+        }
         {
             let mut sess = self.session.lock().unwrap();
             sess.thread_id = Some(tid);
             sess.bootstrapped = false;
+            sess.injected_memories.clear();
         }
         self.refresh_models_async();
         Ok(())
@@ -1293,6 +2168,13 @@ impl CodexBridge {
             "item/completed" => {
                 if let Some(item) = params.get("item") {
                     let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if is_node_repl_transport_closed(item)
+                        && !self.node_repl_dead.swap(true, Ordering::SeqCst)
+                    {
+                        self.log_line(
+                            "⚠ 检测到 node_repl 控制通道断开（Transport closed），将在本轮结束后自动重启并恢复会话…",
+                        );
+                    }
                     if is_tool_item(itype) {
                         // Pause live frame polling as soon as no tool is running so thinking stays clean.
                         let remaining = self
@@ -1539,6 +2421,16 @@ impl CodexBridge {
             self.compact_thread_now();
             return true;
         }
+        let low_cmd = text.to_ascii_lowercase();
+        if matches!(low_cmd.as_str(), "/resume" | "恢复会话" | "恢复上次会话") {
+            self.resume_last_session(None);
+            return true;
+        }
+        if let Some(rest) = text.strip_prefix("/resume ") {
+            let tid = rest.trim();
+            self.resume_last_session(if tid.is_empty() { None } else { Some(tid.to_string()) });
+            return true;
+        }
 
         // Zero-LLM 20ms local reflex when idle for unambiguous desktop commands.
         if !self.is_running() {
@@ -1592,70 +2484,73 @@ impl CodexBridge {
             }
         }
 
-        // If already running, try native `turn/steer` (with expectedTurnId)
+        // If already running, support immediate voice barge-in or fast native `turn/steer`.
+        let mut eff_epoch = required_epoch;
         if self.is_running() {
+            let barge_in_redirect = is_barge_in_redirect(&text);
             let (tid_opt, turn_opt) = {
                 let sess = self.session.lock().unwrap();
                 (sess.thread_id.clone(), sess.active_turn_id.clone())
             };
-            if let Some(tid) = tid_opt {
-                // Compaction turns make `turn/steer` unreliable; hold voice follow-ups instead of dropping them.
-                if self.compacting.load(Ordering::SeqCst) {
+            if !barge_in_redirect {
+                if let Some(tid) = tid_opt {
+                    // Compaction turns make `turn/steer` unreliable; hold voice follow-ups instead of dropping them.
+                    if self.compacting.load(Ordering::SeqCst) {
+                        if let Some(ep) = required_epoch {
+                            if ep.0 != self.cancel_epoch()
+                                || ep.1 != crate::input::pause_epoch()
+                                || crate::input::is_paused()
+                                || self.shutting_down.load(Ordering::SeqCst)
+                            {
+                                return false;
+                            }
+                            self.queue_pending_voice(text.clone(), ep);
+                            self.schedule_pending_voice_flush();
+                            return true;
+                        }
+                    }
+                    let mut steer_params = Json::obj(vec![
+                        ("threadId", Json::Str(tid)),
+                        (
+                            "input",
+                            Json::Arr(vec![Json::obj(vec![
+                                ("type", Json::Str("text".into())),
+                                ("text", Json::Str(text.clone())),
+                            ])]),
+                        ),
+                    ]);
+                    if let Some(turn_id) = turn_opt {
+                        steer_params.insert("expectedTurnId", Json::Str(turn_id));
+                    }
                     if let Some(ep) = required_epoch {
-                        if ep.0 != self.cancel_epoch()
-                            || ep.1 != crate::input::pause_epoch()
-                            || crate::input::is_paused()
-                            || self.shutting_down.load(Ordering::SeqCst)
-                        {
+                        if ep.0 != self.cancel_epoch() || ep.1 != crate::input::pause_epoch() || crate::input::is_paused() {
                             return false;
                         }
-                        self.queue_pending_voice(text.clone(), ep);
-                        self.schedule_pending_voice_flush();
-                        return true;
                     }
-                }
-                let mut steer_params = Json::obj(vec![
-                    ("threadId", Json::Str(tid)),
-                    (
-                        "input",
-                        Json::Arr(vec![Json::obj(vec![
-                            ("type", Json::Str("text".into())),
-                            ("text", Json::Str(text.clone())),
-                        ])]),
-                    ),
-                ]);
-                if let Some(turn_id) = turn_opt {
-                    steer_params.insert("expectedTurnId", Json::Str(turn_id));
-                }
-                if let Some(ep) = required_epoch {
-                    if ep.0 != self.cancel_epoch() || ep.1 != crate::input::pause_epoch() || crate::input::is_paused() {
-                        return false;
-                    }
-                }
-                match self.rpc_call("turn/steer", Some(steer_params), Duration::from_secs(6)) {
-                    Ok(_) => {
-                        let disp = if required_epoch.is_some() { "[voice]" } else { text.as_str() };
-                        self.log_line(&format!("↪ 中途补充指令：{}", disp));
-                        return true;
-                    }
-                    Err(_) if required_epoch.is_some() => {
-                        let ep = required_epoch.unwrap();
-                        if ep.0 != self.cancel_epoch()
-                            || ep.1 != crate::input::pause_epoch()
-                            || crate::input::is_paused()
-                            || self.shutting_down.load(Ordering::SeqCst)
-                        {
-                            return false;
+                    match self.rpc_call("turn/steer", Some(steer_params), Duration::from_millis(1500)) {
+                        Ok(_) => {
+                            let disp = if required_epoch.is_some() { "[voice]" } else { text.as_str() };
+                            self.log_line(&format!("↪ 中途补充指令：{}", disp));
+                            return true;
                         }
-                        self.queue_pending_voice(text.clone(), ep);
-                        self.schedule_pending_voice_flush();
-                        return true;
+                        Err(_) => {
+                            // Fast barge-in fallback: interrupt current turn immediately instead of queuing behind it.
+                        }
                     }
-                    Err(_) => {}
                 }
             }
-            self.stop();
-            thread::sleep(Duration::from_millis(120));
+            if let Some(ep) = required_epoch {
+                if ep.0 != self.cancel_epoch()
+                    || ep.1 != crate::input::pause_epoch()
+                    || crate::input::is_paused()
+                    || self.shutting_down.load(Ordering::SeqCst)
+                {
+                    return false;
+                }
+            }
+            self.interrupt_for_barge_in();
+            eff_epoch = required_epoch.map(|(_, p_ep)| (self.cancel_epoch(), p_ep));
+            thread::sleep(Duration::from_millis(60));
         }
 
         #[cfg(test)]
@@ -1666,7 +2561,7 @@ impl CodexBridge {
         #[cfg(not(test))]
         {
             if self.running.swap(true, Ordering::SeqCst) {
-                if let Some(ep) = required_epoch {
+                if let Some(ep) = eff_epoch {
                     self.queue_pending_voice(text, ep);
                     self.schedule_pending_voice_flush();
                     return true;
@@ -1674,7 +2569,7 @@ impl CodexBridge {
                 return false;
             }
             let me = Arc::clone(self);
-            thread::spawn(move || me.run_turn_bg(text, required_epoch));
+            thread::spawn(move || me.run_turn_bg(text, eff_epoch));
             true
         }
     }
@@ -1703,6 +2598,8 @@ impl CodexBridge {
             return;
         }
         let t0 = Instant::now();
+        let (drawing, instant, voice) = drawing_intent(&user_text, crate::ui::ink::visible());
+        (self.on_event)(BridgeEvent::LessonStart { seq: my_turn_seq, drawing, instant, voice });
         let lbl = self.config().active_label();
         if required_epoch.is_some() {
             self.log_line(&format!("▶ [{}] 执行：[voice · len={}]", lbl, user_text.chars().count()));
@@ -1715,6 +2612,7 @@ impl CodexBridge {
         });
 
         let result = (|| -> Result<(String, String, String), String> {
+            self.sync_plugins_for_prompt(&user_text);
             self.ensure_ready()?;
             if self.compacting.load(Ordering::SeqCst) {
                 (self.on_event)(BridgeEvent::Status {
@@ -1748,18 +2646,29 @@ impl CodexBridge {
             self.log_line(&format!("🧠 本轮思考挡位：{}", turn_effort));
 
             let os_line = desktop_context_line();
+            let mem_ctx = {
+                let mut sess = self.session.lock().unwrap();
+                crate::memory::build_auto_memory_context(
+                    &self.app_dir,
+                    &os_line,
+                    &user_text,
+                    &mut sess.injected_memories,
+                    !bootstrapped,
+                )
+            };
             let complex_suffix = if is_complex {
                 "\n[复杂任务闭环要求] 端到端推进直至主体完成并看图核验，勿只开界面就停；两次点击无效立即换路径；若连续 3 轮无实质进展或收到用户中途追问，立即收尾并简短汇报现状，严禁死循环。"
             } else {
                 ""
             };
+            let draw_hint = drawing_hint(&user_text, bootstrapped, crate::ui::ink::visible());
             let prompt = if bootstrapped {
                 format!(
-                    "{}\n{}\n[画面提示] 已附带当前屏幕首帧；常规动作由 dp.run 默认带回动作后最新画面，尽量合并连续确定动作减少往返，无需额外调用 dp.screen()。{}",
-                    user_text, os_line, complex_suffix
+                    "{}\n{}{}\n[画面提示] 已附带当前屏幕首帧；常规动作由 dp.run 默认带回动作后最新画面，尽量合并连续确定动作减少往返，无需额外调用 dp.screen()。{}{draw_hint}",
+                    user_text, os_line, mem_ctx, complex_suffix
                 )
             } else {
-                format!("{}{}\n{}{}", bootstrap_hint(&self.app_dir), user_text, os_line, complex_suffix)
+                format!("{}{}\n{}{}{}{draw_hint}", bootstrap_hint(&self.app_dir), user_text, os_line, mem_ctx, complex_suffix)
             };
 
             {
@@ -1862,6 +2771,8 @@ impl CodexBridge {
             self.schedule_pending_voice_flush();
         }
         let dt = t0.elapsed().as_secs_f64();
+        let success = matches!(&result, Ok((status, _, error)) if status == "completed" && error.trim().is_empty());
+        (self.on_event)(BridgeEvent::LessonEnd { seq: my_turn_seq, success });
         match result {
             Ok((status, reply, error)) => {
                 if status == "interrupted" {
@@ -1870,6 +2781,12 @@ impl CodexBridge {
                         state: "ready".into(),
                         text: "已停止".into(),
                     });
+                    if self.turn_seq.load(Ordering::SeqCst) == my_turn_seq
+                        && !self.shutting_down.load(Ordering::SeqCst)
+                        && !self.recover_dead_node_repl_if_needed()
+                    {
+                        self.compact_thread_if_bloated();
+                    }
                 } else if !error.trim().is_empty() || status != "completed" {
                     let detail = clean_turn_error(&error);
                     let msg = if detail.is_empty() {
@@ -1886,6 +2803,11 @@ impl CodexBridge {
                         state: "error".into(),
                         text: "执行失败".into(),
                     });
+                    if self.turn_seq.load(Ordering::SeqCst) == my_turn_seq
+                        && !self.shutting_down.load(Ordering::SeqCst)
+                    {
+                        self.recover_dead_node_repl_if_needed();
+                    }
                 } else {
                     let msg = if reply.is_empty() { "已完成".into() } else { reply };
                     self.log_line(&format!("✓ [{:.1}s · {}] {}", dt, lbl, msg));
@@ -1902,7 +2824,9 @@ impl CodexBridge {
                         state: "ready".into(),
                         text: format!("完成 ({:.1}s)", dt),
                     });
-                    self.compact_thread_if_bloated();
+                    if !self.recover_dead_node_repl_if_needed() {
+                        self.compact_thread_if_bloated();
+                    }
                 }
             }
             Err(err) => {
@@ -1915,8 +2839,36 @@ impl CodexBridge {
                     state: "error".into(),
                     text: "执行失败".into(),
                 });
+                if self.turn_seq.load(Ordering::SeqCst) == my_turn_seq
+                    && !self.shutting_down.load(Ordering::SeqCst)
+                {
+                    self.recover_dead_node_repl_if_needed();
+                }
             }
         }
+    }
+
+    /// If `node_repl` died (`Transport closed`) during the finished turn, restart `codex app-server`
+    /// in the background and seamlessly resume the current thread so the next turn has a fresh MCP.
+    fn recover_dead_node_repl_if_needed(self: &Arc<Self>) -> bool {
+        if self.shutting_down.load(Ordering::SeqCst) || self.running.load(Ordering::Relaxed) {
+            return false;
+        }
+        if !self.node_repl_dead.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        let cur_tid = self.session.lock().unwrap().thread_id.clone();
+        if let Some(tid) = cur_tid {
+            *self.pending_resume_thread_id.lock().unwrap() = Some(tid);
+        }
+        self.close_process();
+        self.log_line("♻ node_repl 断联自愈：正在后台重启 codex app-server 并恢复当前会话…");
+        (self.on_event)(BridgeEvent::Status {
+            state: "running".into(),
+            text: "正在自动恢复控制通道…".into(),
+        });
+        self.warmup();
+        true
     }
 
     /// Skydive-style context handling: don't wipe the thread. When screens accumulate and the
@@ -1983,17 +2935,25 @@ impl CodexBridge {
     }
 
     /// Passively append perceptually changed screen frames via `thread/inject_items`
-    /// ONLY when a tool call stays in flight continuously (>= 8s). Fast `dp.run` calls
-    /// already return their own post-action screenshot, and model reasoning stays spam-free.
+    /// while a tool call is in flight:
+    /// - Action-triggered or foreground-window-change triggered (debounced >= 1.2s)
+    /// - Periodic fallback every 8s
+    /// - Strictly frame-diff gated (`thumb_changed`) so static screens never bloat context
+    /// - Syncs baseline with explicit `dp.screen`/`dp.run`/`dp.roi`/`dp.burst` captures
     fn feed_live_frames(
         self: &Arc<Self>,
         thread_id: String,
         started: Instant,
         initial_thumb: Option<[u8; 160]>,
     ) {
-        const PERIOD_MS: u64 = 8000;
         const SLICE_MS: u64 = 250;
         let mut last_thumb: Option<[u8; 160]> = initial_thumb;
+        let mut last_action_seq: u64 = action_trigger_seq();
+        let mut last_observed_seq: u64 = observed_frame_seq();
+        let mut last_fg_sig: (isize, String) = foreground_window_signature();
+        let mut pending_action = false;
+        let mut pending_window = false;
+        let mut since_last_inject_ms: u64 = LIVE_MIN_TRIGGER_GAP_MS;
         let mut injected: u32 = 0;
         let mut fail_logged = false;
         let mut active_tool_ms: u64 = 0;
@@ -2010,16 +2970,59 @@ impl CodexBridge {
                     break;
                 }
             }
+            since_last_inject_ms = since_last_inject_ms.saturating_add(SLICE_MS);
+
+            // Sync baseline whenever an explicit observation/action-with-image already sent a frame.
+            let cur_obs_seq = observed_frame_seq();
+            if cur_obs_seq != last_observed_seq {
+                last_observed_seq = cur_obs_seq;
+                if let Some(obs_thumb) = latest_observed_thumb() {
+                    last_thumb = Some(obs_thumb);
+                }
+                last_action_seq = action_trigger_seq();
+                last_fg_sig = foreground_window_signature();
+                pending_action = false;
+                pending_window = false;
+                active_tool_ms = 0;
+                since_last_inject_ms = 0;
+                continue;
+            }
+
             // Strictly pause while the model is thinking or idle between tools.
             if !self.feed_live.load(Ordering::SeqCst) {
                 active_tool_ms = 0;
+                pending_action = false;
+                pending_window = false;
+                last_action_seq = action_trigger_seq();
+                last_fg_sig = foreground_window_signature();
                 continue;
             }
+
             active_tool_ms += SLICE_MS;
-            if active_tool_ms < PERIOD_MS {
-                continue;
+            let cur_act_seq = action_trigger_seq();
+            if cur_act_seq != last_action_seq {
+                last_action_seq = cur_act_seq;
+                pending_action = true;
             }
+            let cur_fg_sig = foreground_window_signature();
+            if cur_fg_sig != last_fg_sig {
+                last_fg_sig = cur_fg_sig;
+                pending_window = true;
+            }
+
+            let Some(reason) = live_frame_trigger_reason(
+                pending_action,
+                pending_window,
+                active_tool_ms,
+                since_last_inject_ms,
+            ) else {
+                continue;
+            };
+
+            pending_action = false;
+            pending_window = false;
             active_tool_ms = 0;
+
             if let Some(cur_thumb) = capture_screen_thumb() {
                 if let Some(prev) = last_thumb {
                     if !thumb_changed(&prev, &cur_thumb) {
@@ -2035,7 +3038,12 @@ impl CodexBridge {
             if !self.feed_live.load(Ordering::SeqCst) {
                 continue;
             }
-            let tag = format!("t+{:.0}s", started.elapsed().as_secs_f64());
+            let tag = format!("t+{:.1}s", started.elapsed().as_secs_f64());
+            let reason_zh = match reason {
+                "action" => "动作触发",
+                "window" => "窗口切换",
+                _ => "定时轮询",
+            };
             let data_url = format!("data:image/jpeg;base64,{}", base64_encode(&frame.png));
             let item = Json::obj(vec![
                 ("type", Json::Str("message".into())),
@@ -2048,8 +3056,8 @@ impl CodexBridge {
                             (
                                 "text",
                                 Json::Str(format!(
-                                    "[实时画面 @{}] 自动屏幕更新（{}×{} JPEG），仅更新视野，不是新指令。",
-                                    tag, frame.width, frame.height
+                                    "[实时画面 @{} · {}] 自动屏幕更新（{}×{} JPEG），仅更新视野，不是新指令。",
+                                    tag, reason_zh, frame.width, frame.height
                                 )),
                             ),
                         ]),
@@ -2067,8 +3075,12 @@ impl CodexBridge {
             match self.rpc_call("thread/inject_items", Some(params), Duration::from_secs(5)) {
                 Ok(_) => {
                     injected += 1;
-                    if injected <= 2 || injected % 10 == 0 {
-                        self.log_line(&format!("[live] 已注入实时画面 #{} @{}", injected, tag));
+                    since_last_inject_ms = 0;
+                    if injected <= 3 || injected % 10 == 0 {
+                        self.log_line(&format!(
+                            "[live] 已注入实时画面 #{} @{} ({})",
+                            injected, tag, reason
+                        ));
                     }
                 }
                 Err(e) => {
@@ -2130,11 +3142,118 @@ impl CodexBridge {
         }
     }
 
+    /// Interrupts the active turn immediately for a new voice command without pausing desktop control.
+    pub fn interrupt_for_barge_in(self: &Arc<Self>) {
+        self.cancel_epoch.fetch_add(1, Ordering::SeqCst);
+        self.clear_pending_voice();
+        crate::input::release_all_modifiers();
+        let (tid, turn_id) = {
+            let sess = self.session.lock().unwrap();
+            let target = sess
+                .active_turn_id
+                .clone()
+                .or_else(|| sess.last_started_turn_id.clone())
+                .or_else(|| sess.compact_turn_id.clone());
+            (sess.thread_id.clone(), target)
+        };
+        self.compacting.store(false, Ordering::SeqCst);
+        {
+            let (lock, cv) = &*self.turn_lock;
+            let mut ts = lock.lock().unwrap();
+            ts.done = true;
+            ts.status = "interrupted".into();
+            cv.notify_all();
+        }
+        self.running.store(false, Ordering::Relaxed);
+        self.log_line("⚡ 语音实时打断：已中断当前任务并切换到新指令");
+        if let (Some(t), Some(tu)) = (tid, turn_id) {
+            let me = Arc::clone(self);
+            thread::spawn(move || {
+                let _ = me.rpc_call(
+                    "turn/interrupt",
+                    Some(Json::obj(vec![
+                        ("threadId", Json::Str(t)),
+                        ("turnId", Json::Str(tu)),
+                    ])),
+                    Duration::from_secs(3),
+                );
+            });
+        }
+    }
+
+    fn sync_plugins_for_prompt(&self, user_text: &str) {
+        let (requested, explicit_reset) = resolve_on_demand_plugins(user_text);
+        let mut changed = false;
+        let mut labels: Vec<String> = Vec::new();
+        {
+            let mut cur = self.active_plugins.lock().unwrap();
+            if explicit_reset {
+                if !cur.is_empty() {
+                    cur.clear();
+                    changed = true;
+                }
+            } else if !requested.is_empty() {
+                for pid in requested {
+                    if !cur.iter().any(|x| x == &pid) {
+                        cur.push(pid);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cur.sort();
+                    labels = cur.iter().map(|p| short_plugin_label(p).to_string()).collect();
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+        self.close_process();
+        if explicit_reset {
+            self.log_line("⚡ 已切回零插件极速模式");
+        } else {
+            let joined = labels.join(", ");
+            self.log_line(&format!("🔌 按需加载插件：[{}]（轻量重载会话中…）", joined));
+            (self.on_event)(BridgeEvent::Status {
+                state: "running".into(),
+                text: format!("按需加载插件: {}", joined),
+            });
+        }
+    }
+
     pub fn reset_session(self: &Arc<Self>) {
         self.stop();
+        *self.pending_resume_thread_id.lock().unwrap() = None;
+        self.active_plugins.lock().unwrap().clear();
         self.close_process();
-        self.log_line("已重置本地 Agent 常驻会话，正在重新预热…");
+        self.log_line("已重置本地 Agent 常驻会话（零插件极速模式），正在重新预热…");
         self.warmup();
+    }
+
+    pub fn resume_last_session(self: &Arc<Self>, explicit_tid: Option<String>) -> bool {
+        let current_tid = self.session.lock().unwrap().thread_id.clone();
+        let target = explicit_tid
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| crate::memory::pick_resume_thread_id(&self.app_dir, current_tid.as_deref()));
+        let Some(tid) = target else {
+            self.log_line("⚠ 未找到可恢复的历史会话记录");
+            (self.on_event)(BridgeEvent::Bubble {
+                text: "未找到可恢复的历史会话记录".into(),
+                kind: "error".into(),
+            });
+            return false;
+        };
+        self.stop();
+        *self.pending_resume_thread_id.lock().unwrap() = Some(tid.clone());
+        self.close_process();
+        self.log_line(&format!("♻ 正在恢复历史会话：{}…", tid));
+        (self.on_event)(BridgeEvent::Status {
+            state: "running".into(),
+            text: "正在恢复上次会话…".into(),
+        });
+        self.warmup();
+        true
     }
 
     pub fn shutdown(&self) {
@@ -2174,9 +3293,11 @@ impl CodexBridge {
         sess.compact_turn_id = None;
         sess.last_started_turn_id = None;
         sess.bootstrapped = false;
+        sess.injected_memories.clear();
         self.active_tools.store(0, Ordering::SeqCst);
         self.feed_live.store(false, Ordering::SeqCst);
         self.compacting.store(false, Ordering::SeqCst);
+        self.node_repl_dead.store(false, Ordering::SeqCst);
         self.ctx_tokens.store(0, Ordering::Relaxed);
         self.base_ctx_tokens.store(0, Ordering::Relaxed);
     }
@@ -2327,6 +3448,34 @@ mod tests {
     }
 
     #[test]
+    fn single_pass_does_not_request_partial_diagrams() {
+        let prompt = drawing_hint("这次一次显示，不要语音", true, true);
+        assert!(prompt.contains(INSTANT_HINT));
+        assert!(!prompt.contains(STEP_HINT));
+        assert_eq!(drawing_intent("一次显示画布", false), (true, Some(true), None));
+        assert!(drawing_hint("逐笔画图", true, true).contains(STEP_HINT));
+    }
+
+    #[test]
+    fn explicit_drawing_modes_are_turn_local() {
+        assert_eq!(drawing_intent("标注结合画图，讲解一下这个题目", false), (true, None, None));
+        assert_eq!(drawing_intent("请逐笔标注，边画边讲", false), (true, Some(false), Some(true)));
+        assert_eq!(drawing_intent("画图一步到位，不要语音讲解", false), (true, Some(true), Some(false)));
+        assert!(!drawing_intent("打开画图软件", false).0);
+        assert!(!drawing_intent("取消标注", true).0);
+        assert!(!drawing_intent("播放动画", false).0);
+        assert!(drawing_hint("画图说明", true, false).contains("append:true"));
+    }
+
+    #[test]
+    fn drawing_contract_available_for_diagrams_and_active_annotations() {
+        assert!(drawing_hint("画图说明", true, false).contains("kind:'draw'"));
+        assert!(drawing_hint("这里呢", true, true).contains("标注不属于底层应用"));
+        assert!(drawing_hint("hello", false, false).contains("canvas"));
+        assert!(drawing_hint("打开设置", true, false).is_empty());
+    }
+
+    #[test]
     fn turn_error_json_is_unwrapped_for_display() {
         let raw = r#"{"error":{"message":"Invalid request parameter: input[16].content[1]. Please check your request.","type":"invalid_request_error","param":"input[16].content[1]","code":"invalid_value"}}"#;
         assert_eq!(
@@ -2472,6 +3621,75 @@ mod tests {
     }
 
     #[test]
+    fn codex_provider_toml_upsert_parse_and_delete_roundtrip() {
+        let base = "model = \"example-model\"\nmodel_provider = \"example_provider\"\n\n[model_providers.example_provider]\nname = \"example_provider\"\nbase_url = \"https://api.example.com/v1\"\nwire_api = \"responses\"\nenv_key = \"EXAMPLE_API_KEY\"\n";
+        let added = upsert_provider_in_toml(
+            base,
+            &CodexProviderSpec {
+                id: "openrouter".into(),
+                name: "OpenRouter".into(),
+                base_url: "https://openrouter.ai/api/v1".into(),
+                wire_api: "chat".into(),
+                bearer_token: "test-only-placeholder".into(),
+                env_key: String::new(),
+            },
+        )
+        .expect("insert provider");
+        let parsed = parse_provider_from_toml(&added, "openrouter").expect("parse inserted");
+        assert_eq!(parsed.name, "OpenRouter");
+        assert_eq!(parsed.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(parsed.wire_api, "chat");
+        assert_eq!(parsed.bearer_token, "test-only-placeholder");
+        assert!(parsed.env_key.is_empty());
+        assert!(added.contains("model = \"example-model\""));
+        assert!(added.contains("[model_providers.example_provider]"));
+
+        let updated = upsert_provider_in_toml(
+            &added,
+            &CodexProviderSpec {
+                id: "openrouter".into(),
+                name: "OpenRouter Pro".into(),
+                base_url: "https://openrouter.ai/api/v1".into(),
+                wire_api: "responses".into(),
+                bearer_token: String::new(),
+                env_key: "OPENROUTER_API_KEY".into(),
+            },
+        )
+        .expect("update provider");
+        let parsed2 = parse_provider_from_toml(&updated, "openrouter").expect("parse updated");
+        assert_eq!(parsed2.name, "OpenRouter Pro");
+        assert_eq!(parsed2.wire_api, "responses");
+        assert!(parsed2.bearer_token.is_empty());
+        assert_eq!(parsed2.env_key, "OPENROUTER_API_KEY");
+        assert_eq!(updated.matches("[model_providers.openrouter]").count(), 1);
+
+        let (deleted, removed) = delete_provider_from_toml(&updated, "openrouter").expect("delete");
+        assert!(removed);
+        assert!(parse_provider_from_toml(&deleted, "openrouter").is_none());
+        assert!(parse_provider_from_toml(&deleted, "example_provider").is_some());
+    }
+
+    #[test]
+    fn codex_provider_validation_rejects_bad_id_and_url() {
+        assert!(validate_provider_id("").is_err());
+        assert!(validate_provider_id("bad id").is_err());
+        assert!(validate_provider_id("bad.id").is_err());
+        assert!(validate_provider_id("ok_id-1").is_ok());
+        let bad_url = upsert_provider_in_toml(
+            "",
+            &CodexProviderSpec {
+                id: "test".into(),
+                name: "Test".into(),
+                base_url: "not-a-url".into(),
+                wire_api: "responses".into(),
+                bearer_token: String::new(),
+                env_key: String::new(),
+            },
+        );
+        assert!(bad_url.is_err());
+    }
+
+    #[test]
     fn tool_item_lifecycle_gates_feed_live_and_resets_on_completion() {
         let events = Arc::new(Mutex::new(Vec::<String>::new()));
         let ev_cb = Arc::clone(&events);
@@ -2510,5 +3728,180 @@ mod tests {
         let seen = events.lock().unwrap().clone();
         assert!(seen.iter().any(|s| s.contains("等待模型下一步")));
         assert!(seen.iter().any(|s| s.contains("模型思考中")));
+    }
+
+    #[test]
+    fn live_frame_trigger_responds_to_action_window_and_respects_debounce() {
+        // Action or window change triggers immediately once debounce elapsed
+        assert_eq!(live_frame_trigger_reason(true, false, 250, 1200), Some("action"));
+        assert_eq!(live_frame_trigger_reason(false, true, 250, 1200), Some("window"));
+        assert_eq!(live_frame_trigger_reason(true, true, 250, 1500), Some("action"));
+
+        // Suppressed during debounce window
+        assert_eq!(live_frame_trigger_reason(true, false, 250, 500), None);
+        assert_eq!(live_frame_trigger_reason(false, true, 250, 1000), None);
+
+        // Quiet screen waits until periodic 8s fallback
+        assert_eq!(live_frame_trigger_reason(false, false, 4000, 4000), None);
+        assert_eq!(live_frame_trigger_reason(false, false, 8000, 8000), Some("periodic"));
+    }
+
+    #[test]
+    fn on_demand_plugin_routing_stays_zero_by_default_and_never_enables_cua() {
+        // Everyday desktop control stays in zero-plugin fast mode
+        assert_eq!(resolve_on_demand_plugins("打开网易云音乐播放一首歌"), (vec![], false));
+        assert_eq!(resolve_on_demand_plugins("帮我点一下右下角"), (vec![], false));
+
+        // Automatic intent detection loads only the required plugin(s)
+        assert_eq!(
+            resolve_on_demand_plugins("帮我解析这个 report.pdf 并做成 Excel 表格"),
+            (
+                vec![
+                    "pdf@openai-primary-runtime".to_string(),
+                    "spreadsheets@openai-primary-runtime".to_string(),
+                ],
+                false
+            )
+        );
+        assert_eq!(
+            resolve_on_demand_plugins("用 @visualize 画个折线图"),
+            (vec!["visualize@openai-bundled".to_string()], false)
+        );
+
+        // Conflicting CUA plugins are never enabled
+        let (cua, reset) = resolve_on_demand_plugins("@computer-use @unified-computer-use");
+        assert!(cua.is_empty());
+        assert!(!reset);
+
+        // Explicit reset returns to zero-plugin fast mode
+        assert_eq!(resolve_on_demand_plugins("关闭插件"), (vec![], true));
+        assert_eq!(resolve_on_demand_plugins("@no-plugins"), (vec![], true));
+
+        // Stateful bridge syncing: sticky across follow-ups, resets on explicit command
+        let b = mk_bridge();
+        assert!(b.active_plugins.lock().unwrap().is_empty());
+        b.sync_plugins_for_prompt("打开微信");
+        assert!(b.active_plugins.lock().unwrap().is_empty());
+        b.sync_plugins_for_prompt("帮我做个 PPT 演示文稿");
+        assert_eq!(
+            *b.active_plugins.lock().unwrap(),
+            vec!["presentations@openai-primary-runtime".to_string()]
+        );
+        // Follow-up without plugin keyword keeps loaded plugin without clearing
+        b.sync_plugins_for_prompt("把第二页标题改大一点");
+        assert_eq!(
+            *b.active_plugins.lock().unwrap(),
+            vec!["presentations@openai-primary-runtime".to_string()]
+        );
+        b.sync_plugins_for_prompt("关闭插件");
+        assert!(b.active_plugins.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn proxy_server_parsing_and_enable_semantics() {
+        let sch = "http";
+        let s5 = "socks5";
+        let h = "127.0.0.1";
+        let p1 = format!("{}:10809", h);
+        let p1_http = format!("{}://{}:10809", sch, h);
+        assert_eq!(parse_proxy_server(&p1), Some(p1_http.clone()));
+        assert_eq!(parse_proxy_server(&p1_http), Some(p1_http.clone()));
+
+        let split = format!("http={}:8080;https={}:8443;socks={}:1080", h, h, h);
+        assert_eq!(parse_proxy_server(&split), Some(format!("{}://{}:8443", sch, h)));
+
+        let http_socks = format!("http={}:8080;socks={}:1080", h, h);
+        assert_eq!(parse_proxy_server(&http_socks), Some(format!("{}://{}:8080", sch, h)));
+
+        let socks_only = format!("socks={}:1080", h);
+        assert_eq!(parse_proxy_server(&socks_only), Some(format!("{}://{}:1080", s5, h)));
+
+        assert_eq!(parse_proxy_server(""), None);
+        assert_eq!(parse_proxy_server("   "), None);
+
+        assert_eq!(resolve_wininet_proxy(Some(0), Some(&p1), None, Some("api.example.com")), None);
+        assert_eq!(resolve_wininet_proxy(None, Some(&p1), None, Some("api.example.com")), None);
+        assert_eq!(
+            resolve_wininet_proxy(Some(1), Some(&p1), Some("localhost;127.*;<local>"), Some("api.example.com")),
+            Some(p1_http.clone())
+        );
+        assert_eq!(
+            resolve_wininet_proxy(Some(1), Some(&p1), Some("*.example.com;<local>"), Some("api.example.com")),
+            None
+        );
+        assert_eq!(
+            resolve_wininet_proxy(Some(1), Some(&p1), Some("*"), Some("api.example.com")),
+            None
+        );
+    }
+
+    #[test]
+    fn proxy_env_precedence_and_bypass() {
+        let sch = "http";
+        let env_map = |k: &str| -> Option<String> {
+            match k {
+                "HTTPS_PROXY" => Some("127.0.0.1:9443".into()),
+                "HTTP_PROXY" => Some("127.0.0.1:9080".into()),
+                "ALL_PROXY" => Some("127.0.0.1:9050".into()),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            detect_proxy_from_env_with(Some("api.example.com"), env_map),
+            Some(format!("{}://127.0.0.1:9443", sch))
+        );
+
+        let env_with_noproxy = |k: &str| -> Option<String> {
+            match k {
+                "HTTPS_PROXY" => Some("127.0.0.1:9443".into()),
+                "NO_PROXY" => Some("localhost,*.example.com".into()),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            detect_proxy_from_env_with(Some("api.example.com"), env_with_noproxy),
+            None
+        );
+        assert_eq!(
+            detect_proxy_from_env_with(Some("api.example.org"), env_with_noproxy),
+            Some(format!("{}://127.0.0.1:9443", sch))
+        );
+    }
+
+    #[test]
+    fn node_repl_transport_closed_marks_dead_and_resets_on_close() {
+        let b = mk_bridge();
+        assert!(!b.node_repl_dead.load(Ordering::SeqCst));
+
+        // Normal succeeded mcpToolCall does not mark dead
+        b.handle_server_message(
+            json::parse(
+                r#"{"method":"item/completed","params":{"item":{"type":"mcpToolCall","server":"node_repl","tool":"js","status":"completed"}}}"#,
+            )
+            .unwrap(),
+        );
+        assert!(!b.node_repl_dead.load(Ordering::SeqCst));
+
+        // Non-transport error does not mark dead
+        b.handle_server_message(
+            json::parse(
+                r#"{"method":"item/completed","params":{"item":{"type":"mcpToolCall","server":"node_repl","tool":"js","status":"failed","error":{"message":"ReferenceError: x is not defined"}}}}"#,
+            )
+            .unwrap(),
+        );
+        assert!(!b.node_repl_dead.load(Ordering::SeqCst));
+
+        // Transport closed error marks node_repl_dead = true
+        b.handle_server_message(
+            json::parse(
+                r#"{"method":"item/completed","params":{"item":{"type":"mcpToolCall","server":"node_repl","tool":"js","status":"failed","error":{"message":"tool call failed for `node_repl/js`\n\nCaused by:\n    Transport closed"}}}}"#,
+            )
+            .unwrap(),
+        );
+        assert!(b.node_repl_dead.load(Ordering::SeqCst));
+
+        // close_process clears node_repl_dead cleanly
+        b.close_process();
+        assert!(!b.node_repl_dead.load(Ordering::SeqCst));
     }
 }
