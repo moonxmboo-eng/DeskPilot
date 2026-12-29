@@ -60,3 +60,7 @@ DeskPilot GUI 现采用 CPU + GPU 分离的常驻语音架构，并与原版 v1 
 - **安全门禁**：仅经 `(generation, session, utt)`、来源、机主声纹与取消代次复核的唯一 `final` 才能提交；`partial`、`review`（可编辑确认）、`blocked`（声纹拦截）与 `cancelled` 永不自动执行。急停词（停、停止、别动、stop、OK stop 等）优先本地急停，常规日志默认脱敏不写入转写原文。
 - 将 `voice_config.example.json` 复制到程序目录并命名为 `voice_config.json`。示例选择 `qwen-0.6b`。可以用 `--resource-root` 指定包含语音环境和模型的资源目录。
 - **验收与基准**：详见 [docs/voice-benchmark.md](docs/voice-benchmark.md) 与 [docs/voice-acceptance.md](docs/voice-acceptance.md)。
+
+## 许可证
+
+DeskPilot 采用 [MITNC-1.1（MIT + No Capture）](LICENSE) 源码可用许可证。除条款列明的排除方外，使用者可按协议商用、修改和分发本项目。第三方代码、依赖和模型遵循各自的许可条款。
