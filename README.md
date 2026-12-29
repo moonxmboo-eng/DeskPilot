@@ -63,4 +63,9 @@ DeskPilot GUI 现采用 CPU + GPU 分离的常驻语音架构，并与原版 v1 
 
 ## 许可证
 
-DeskPilot 采用 [MITNC-1.1（MIT + No Capture）](LICENSE) 源码可用许可证。除条款列明的排除方外，使用者可按协议商用、修改和分发本项目。第三方代码、依赖和模型遵循各自的许可条款。
+DeskPilot 采用[自定义源码可用许可证](LICENSE)（`LicenseRef-DeskPilot-1.0`）。本许可保留 [MITNC-1.1](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE) 的通用限制，并在第 2(f) 条加入源自 [MITNC-1.0](https://github.com/the-shop/mitnc/blob/v1.0/LICENSE) 的独立排除条款。
+
+- **明确排除 Anthropic 及其关联方**。只要符合第 2(f) 条定义，即使没有触发通用限制，或已满足 30 天纠正条件，仍无法依据本许可获得授权。代表这些主体行事的人员和为其利益运行的系统也在相应范围内受限。
+- **独立用户仍可选用 Claude 等工具**。第 2(d) 条允许符合条件的用户为自己的目的使用第三方 AI 服务。服务商无权借此为自身留存项目内容，或用其训练、评测、蒸馏模型。
+
+未被排除的使用者可按许可条款商用、修改和分发本项目。第三方代码、依赖和模型遵循各自的许可条款。

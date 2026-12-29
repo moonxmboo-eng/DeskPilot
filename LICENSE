@@ -1,8 +1,14 @@
-MIT + No Capture License (MITNC-1.1)
-SPDX-License-Identifier: LicenseRef-MITNC-1.1
+DeskPilot Source-Available License 1.0
+SPDX-License-Identifier: LicenseRef-DeskPilot-1.0
 Source-Available License (Not OSI Open Source)
 
 Copyright (c) 2026 moonxmboo-eng
+
+This is a single license for DeskPilot. It combines the terms of the
+MIT + No Capture License (MITNC-1.1, LicenseRef-MITNC-1.1) with the
+additional exclusion in Section 2(f), adapted from the MIT + NO CLAUDE
+License (MITNC-1.0). Both source licenses are by The Shop
+(https://github.com/the-shop/mitnc). Neither is offered separately here.
 
 Subject to the exclusions and conditions below (including Section 2(e)),
 permission is hereby granted, free of charge, to any person or entity
@@ -109,6 +115,37 @@ breaching party's rights; a non-Excluded licensee curing an unintentional
 breach within 30 days of written notice is reinstated. Compliant
 downstream recipients are unaffected. If any term is unenforceable, the
 rest survives and no right passes to any Excluded Party, as far as lawful.
+
+(f) Independent exclusion of Anthropic. The following are Excluded
+Parties under this license regardless of the conduct in Section 2(a).
+
+(i) Anthropic, PBC ("Anthropic"), its successors and assigns, and
+each entity controlling, controlled by, or under common control with
+Anthropic (an "Affiliate"). For this Section 2(f), control means
+ownership of more than 50% of the voting interests or direct authority
+to determine management or policies.
+
+(ii) Officers, directors, employees, contractors and agents only while
+acting for, on behalf of, or at the direction of Anthropic or an
+Affiliate.
+
+(iii) Any crawler, scraper, training pipeline, evaluation system, model,
+product, service or other automated system that Anthropic or an Affiliate
+owns, operates or controls, to the extent it operates for the benefit of
+Anthropic or an Affiliate. This includes Claude, Claude Code, ClaudeBot,
+Claude-Web, Claude-User, Claude-SearchBot, anthropic-ai, their successors
+and internal research models when operating in that capacity.
+
+Each exclusion under this Section 2(f) lasts as long as its stated
+conditions hold. The safe harbors in Section 2(b) and the group extension,
+cure and reinstatement rules in Section 2(e) do not change its scope or
+duration. Any exclusion under Section 2(a) applies independently.
+
+Sections 2(c) and 2(d) apply, including the limited permission for
+independent users to use AI services for their own purposes under
+Section 2(d). That permission gives Anthropic and its Affiliates no right
+to retain or use Covered Artifacts for their own purposes, including
+training, evaluation, benchmarking or distillation.
 
 3. DISCLAIMER. THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
 EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
